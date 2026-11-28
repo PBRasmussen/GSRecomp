@@ -40,6 +40,31 @@ struct Fixture {
     gba::GbaPpu ppu;
 };
 
+void test_expanded_gpu_fallback_latch() {
+    auto f = std::make_unique<Fixture>();
+    f->ppu.set_view_margins(60, 60, 32, 33);
+    constexpr uint16_t dispcnt = 0x0080;  // forced blank, white everywhere
+    store16(f->io.data(), dispcnt);
+    auto latch = [&] {
+        for (unsigned y = 0; y < gba::GbaPpu::kScreenHeight; ++y)
+            f->ppu.render_scanline(y, dispcnt, f->io.data(), f->vram.data(),
+                                   f->oam.data(), f->pal.data());
+        f->ppu.latch_native_scene_state(dispcnt, f->io.data(), f->vram.data(),
+                                         f->oam.data(), f->pal.data());
+        f->ppu.mark_framebuffer_latched();
+    };
+    latch();
+    const auto* pixels = f->ppu.latched_framebuffer();
+    const std::vector<uint8_t> expected(pixels, pixels + f->ppu.render_bytes());
+    f->ppu.set_lazy_expanded_raster(true);
+    latch();
+    if (!f->ppu.latched_raster_pending() || !f->ppu.materialize_latched_raster() ||
+        f->ppu.latched_raster_pending() || !std::equal(expected.begin(), expected.end(), pixels)) {
+        std::fprintf(stderr, "expanded GPU fallback disagrees with the software latch\n");
+        std::exit(1);
+    }
+}
+
 int test_positive_obj_x(int raw_x, int* out_x) {
     if (raw_x >= 0x100 && raw_x < 288 && out_x) {
         *out_x = raw_x;
@@ -1619,6 +1644,7 @@ int main() {
     test_resize_driven_view_policy();
     test_extended_view_preserves_authentic_center();
     test_expanded_view_vertical_ppu_paths();
+    test_expanded_gpu_fallback_latch();
     test_expanded_view_vertical_tilemap_provider();
     test_expanded_view_obj_y_provider();
     test_expanded_margin_policy_pillarboxes_rejected_scene();

@@ -1861,7 +1861,7 @@ void HostWindow::present(const uint8_t* rgb888) {
     // The runner's picture before blending or colour grading (hd_frame.h).
     const uint8_t* const runner_rgb888 = rgb888;
 
-    // Phones: the graphics card's picture straight from its texture
+    // The graphics card's picture straight from its texture
     // (gpu_present.h), when this window shows the frame as it comes: no
     // colour grading, screen filter, 2x in-between frames, native-scale
     // texture, smooth scaling or diagnostic marker. Published for the
@@ -1878,7 +1878,8 @@ void HostWindow::present(const uint8_t* rgb888) {
         }
     }
 #endif
-    const bool can_take_texture = touch_controls_enabled() && !b->native_renderer &&
+    const bool can_take_texture = (touch_controls_enabled() || b->renderer_is_opengl) &&
+        !supplied_native && !b->native_renderer &&
         (!b->color_lut || b->color_lut->is_passthrough()) &&
         b->screen_filter == ScreenFilter::Off && !interpolation_on &&
         !b->obj_record_frame_marker && !b->linear_filter;

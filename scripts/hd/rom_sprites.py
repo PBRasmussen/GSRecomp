@@ -85,8 +85,8 @@ def decode_frame(rom, at, width, height):
     return bytes(pixels)
 
 
-def colour(rom, index):
-    c = u16(rom, PALETTE + index * 2)
+def colour(rom, index, palette=PALETTE):
+    c = u16(rom, palette + index * 2)
     return bytes([*((v << 3 | v >> 2) for v in (c & 31, c >> 5 & 31, c >> 10 & 31)), 255])
 
 

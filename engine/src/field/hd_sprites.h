@@ -38,6 +38,9 @@ struct Frame {
     std::vector<std::uint8_t> original;     // width x height
     std::vector<std::uint8_t> replacement;  // (width*4) x (height*4)
     bool reported = false;
+
+    // Party frames are stored before the game adds equipment and shadows.
+    bool party_base() const { return (id & 0xE0000000u) == 0x20000000u; }
 };
 
 // What an object's artwork turned out to be, so each is searched for once.
@@ -141,6 +144,7 @@ inline Match search(const Pack& pack, const std::vector<std::uint8_t>& art, int 
         return {};
     for (std::size_t i = 0; i < pack.frames.size(); ++i) {
         const Frame& f = pack.frames[i];
+        if (f.party_base()) continue;
         const int dx = f.width - w, dy = f.height - h;
         for (int y = std::min(0, dy); y <= std::max(0, dy); y += 8)
             for (int x = std::min(0, dx); x <= std::max(0, dx); x += 8)

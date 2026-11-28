@@ -57,7 +57,11 @@ public:
     // Chooses the output size. The native viewport is 240x160; anything wider
     // shows more of the world through the same camera, which is the point of
     // the whole exercise.
-    bool set_output_size(int width, int height);
+    bool set_output_size(int width, int height, int scale = 1);
+    int output_scale() const { return output_scale_; }
+    // One complete 256x256 indexed texture per substituted party object.
+    void clear_hd_objects() { hd_object_rows_.fill(-1); hd_object_count_ = 0; }
+    bool upload_hd_object(int slot, unsigned tile, const std::uint8_t* pixels);
 
     // Uploads video memory and palettes. Call when they have changed; the
     // renderer does not guess. `vram_bytes` is normally 96 KB.
@@ -449,6 +453,11 @@ private:
     gbarecomp::GpuTexture obj_window_mask_ = 0;
     gbarecomp::GpuTexture window_control_ = 0;
     int output_w_ = 0, output_h_ = 0;
+    int output_scale_ = 1;
+    gbarecomp::GpuTexture hd_objects_ = 0;
+    std::array<int, FieldScene::kObjects> hd_object_rows_{};
+    std::array<unsigned, FieldScene::kObjects> hd_object_tiles_{};
+    int hd_object_count_ = 0;
 };
 
 }  // namespace gsr

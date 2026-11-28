@@ -9148,11 +9148,14 @@ struct GpuPresentation {
 };
 gbarecomp::TextureReadbackQueue<GpuPresentation> g_gpu_readback;
 std::shared_ptr<const gsr::GpuFieldCapture> g_world_settled_capture;
+std::vector<std::uint8_t> g_gpu_hd_rgb;
+bool g_gpu_hd_delivered = false;
+gsr::hd::Pack* hd_sprite_pack();
 
 bool draw_gpu_field_capture(gsr::FieldSceneRenderer& renderer,
                             const gsr::GpuFieldCapture& capture,
                             std::uint32_t width, std::uint32_t height,
-                            bool side_picture = false);
+                            bool side_picture = false, bool allow_hd = false);
 
 // ---- World-map margin hold ------------------------------------------------
 //
@@ -9678,12 +9681,80 @@ bool gpu_field_paint_refused(std::uint8_t* rgb, std::uint32_t width,
 
 // Better Field Psy (settings page two), defined with the other options below.
 
+// The party draw list links the displayed OAM attributes with the game's
+// current base-layer frame. These offsets are verified for the USA ROM.
+bool prepare_party_hd_objects(gsr::FieldSceneRenderer& renderer,
+                             const gsr::GpuFieldCapture& capture, const gsr::hd::Pack& pack) {
+    const auto read = [](const auto& bytes, std::size_t at, unsigned count) {
+        std::uint32_t value = 0;
+        if (at > bytes.size() || count > bytes.size() - at) return value;
+        for (unsigned i = 0; i < count; ++i) value |= std::uint32_t(bytes[at + i]) << (8 * i);
+        return value;
+    };
+    if (!gs::usa_europe_rom() || !read(capture.iwram, 0x1F00, 4)) return false;
+    constexpr std::uint32_t ewram_base = 0x02000000u;
+    constexpr std::uint32_t ewram_end = 0x02040000u;
+    constexpr int size = 64, scale = gsr::hd::kScale, hd_size = size * scale;
+    std::uint32_t node = read(capture.iwram, 0x1E60, 4);
+    std::array<std::uint8_t, hd_size * hd_size> pixels;
+    std::vector<std::uint8_t> native;
+    std::array<bool, gsr::FieldScene::kObjects> assigned{};
+    for (int member = 0; member < 4 && node >= ewram_base && node <= ewram_end - 44; ++member) {
+        const auto record = node - ewram_base;
+        const auto layer = read(capture.ewram, record + 40, 4);
+        node = read(capture.ewram, record, 4);
+        if (layer < ewram_base || layer > ewram_end - 24) continue;
+        const auto body = layer - ewram_base;
+        const auto sprite = read(capture.ewram, body, 2);
+        const auto frame = read(capture.ewram, body + 22, 1);
+        if (sprite != 300 && sprite != 301) continue;
+        const auto id = 0x20000000u | (sprite << 8) | frame;
+        const auto match = std::find_if(pack.frames.begin(), pack.frames.end(),
+            [id](const auto& f) { return f.id == id && f.width == 64 && f.height == 64; });
+        if (match == pack.frames.end()) continue;
+        const auto rom_table = read(capture.ewram, body + 8, 4);
+        if (rom_table != (sprite == 300 ? 0x082DDC74u : 0x082E7A1Cu)) continue;
+        const auto owner = read(capture.ewram, record + 28, 4);
+        if (owner >= 96 || read(capture.iwram, 0x1B10 + owner * 4, 2) != 0x1000) continue;
+        const auto offset = read(capture.iwram, 0x1B12 + owner * 4, 2);
+        if (offset == 0xFFFFu || offset % 32 != 0) continue;
+        for (int slot = 0; slot < gsr::FieldScene::kObjects; ++slot) {
+            const auto& object = capture.scene.objects[slot];
+            if (assigned[slot] || !object.present || object.window || object.mosaic ||
+                object.width != size || object.height != size || object.palette >= 0 ||
+                object.tile != offset / 32)
+                continue;
+            if (!gsr::hd::object_indices(capture.scene, object, capture.vram, &native)) continue;
+            // Assemble one complete replacement texture. Pixels not in the
+            // base layer belong to the game's equipment, effects or shadow.
+            for (int y = 0; y < hd_size; ++y)
+                for (int x = 0; x < hd_size; ++x) {
+                    const int i = (y / scale) * size + x / scale;
+                    const auto base = match->original[i];
+                    const auto actual = native[i];
+                    pixels[y * hd_size + x] = actual && actual != base
+                        ? actual : match->replacement[y * hd_size + x];
+                }
+            assigned[slot] = renderer.upload_hd_object(slot, object.tile, pixels.data());
+            break;
+        }
+    }
+    // Keep the same presentation size while a fighter leaves the screen or
+    // a transition briefly publishes no OAM slot for its grant.
+    return true;
+}
+
 bool draw_gpu_field_capture(gsr::FieldSceneRenderer& renderer,
                             const gsr::GpuFieldCapture& capture,
                             std::uint32_t width, std::uint32_t height,
-                            bool side_picture) {
+                            bool side_picture, bool allow_hd) {
+    renderer.clear_hd_objects();
+    const auto* pack = allow_hd ? hd_sprite_pack() : nullptr;
+    const bool hd = pack && std::any_of(pack->frames.begin(), pack->frames.end(),
+        [](const auto& frame) { return frame.party_base(); }) &&
+        prepare_party_hd_objects(renderer, capture, *pack);
     if (!renderer.set_output_size(static_cast<int>(width),
-                                  static_cast<int>(height))) return false;
+                                  static_cast<int>(height), hd ? gsr::hd::kScale : 1)) return false;
     renderer.upload_vram(capture.vram.data(),
                          capture.vram.size());
     if (!capture.room_vram.empty())
@@ -9872,16 +9943,9 @@ bool gpu_field_present_override(std::uint8_t* rgb, std::uint32_t width,
         return false;
     }
 
-    if (!renderer.set_output_size(static_cast<int>(width),
-                                  static_cast<int>(height))) {
-        g_gpu_readback.invalidate();
-        if (gpu_field_only_enabled())
-            return gpu_field_paint_refused(rgb, width, height,
-                                           "the output size was refused");
-        return false;
-    }
     const std::shared_ptr<const gsr::GpuFieldCapture> capture = g_gpu_field_capture;
-    if (!draw_gpu_field_capture(renderer, *capture, width, height)) {
+    if (!draw_gpu_field_capture(renderer, *capture, width, height, false,
+                                direct_ok && !synchronous)) {
         g_gpu_readback.invalidate();
         // Say once why the card declined. Without this the log cannot tell a
         // path that never ran from one that ran and handed every frame back.
@@ -9905,14 +9969,16 @@ bool gpu_field_present_override(std::uint8_t* rgb, std::uint32_t width,
 
     const bool battle = frame.battle_2x;
     const bool source_ok = g_world_map_source_ok && renderer.world_map_used();
-    // Phones: the card's picture straight to the window, no copy back
-    // (gpu_present.h). Also on the world map's sailing view; its menus and
-    // transitions paint on the copied picture (world_map_needs_cpu).
-    if (direct_ok && !synchronous && gbarecomp::gpu_present_accepting() &&
+    const int raster_scale = renderer.output_scale();
+    // The card's picture straight to the window, no copy back. Desktop
+    // OpenGL accepts the HD battle output.
+    // Menus and transitions still use the path that allows CPU painting.
+    if (direct_ok && !synchronous &&
+        gbarecomp::gpu_present_accepting(raster_scale > 1) &&
         !world_map_needs_cpu(*capture)) {
         g_gpu_readback.invalidate();
         gbarecomp::gpu_present_offer({static_cast<unsigned>(renderer.output_texture()),
-                                      static_cast<int>(width), static_cast<int>(height)});
+                                      static_cast<int>(width), static_cast<int>(height), raster_scale});
         world_map_remember_settled(capture, source_ok);
         frame.battle_2x = battle;
         frame.gpu_drawn = true;
@@ -9920,8 +9986,11 @@ bool gpu_field_present_override(std::uint8_t* rgb, std::uint32_t width,
         frame.scene_frame = capture->scene.frame;
         return true;
     }
+    const auto raster_w = width * raster_scale;
+    const auto raster_h = height * raster_scale;
+    if (raster_scale > 1) g_gpu_hd_rgb.resize(std::size_t(raster_w) * raster_h * 3);
     auto delivered = g_gpu_readback.present(surface, renderer.output_texture(),
-        static_cast<int>(width), static_cast<int>(height), rgb,
+        raster_w, raster_h, raster_scale > 1 ? g_gpu_hd_rgb.data() : rgb,
         runtime_current_frame(),
         GpuPresentation{capture, std::move(frame), source_ok}, synchronous);
     if (!delivered) {
@@ -9931,8 +10000,17 @@ bool gpu_field_present_override(std::uint8_t* rgb, std::uint32_t width,
         return gpu_field_only_enabled()
             ? gpu_field_paint_refused(rgb, width, height, "GPU readback failed") : false;
     }
-    world_map_margin_hold(rgb, width, height, renderer, surface,
-                          delivered->capture, delivered->world_source_ok);
+    if (raster_scale > 1) {
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x)
+                std::memcpy(rgb + (std::size_t(y) * width + x) * 3,
+                    g_gpu_hd_rgb.data() + (std::size_t(y * raster_scale) * raster_w +
+                                           x * raster_scale) * 3, 3);
+        g_gpu_hd_delivered = true;
+    } else {
+        world_map_margin_hold(rgb, width, height, renderer, surface,
+                              delivered->capture, delivered->world_source_ok);
+    }
     frame = std::move(delivered->frame);
     frame.gpu_drawn = true;
     frame.scene = delivered->capture;
@@ -10056,10 +10134,11 @@ gsr::hd::Pack* hd_sprite_pack() {
 // artwork. `scene` is the description that picture was drawn from.
 void offer_hd_frame(const gbarecomp::SceneSnapshot* scene, const std::uint8_t* rgb,
                     std::uint32_t width, std::uint32_t height) {
-    gsr::hd::Pack* pack = hd_sprite_pack();
-    if (!pack || !scene) return;
+    if (!scene) return;
     // Every scene this runner records is a GpuFieldCapture.
     const auto& capture = static_cast<const gsr::GpuFieldCapture&>(*scene);
+    gsr::hd::Pack* pack = hd_sprite_pack();
+    if (!pack) return;
     static std::vector<std::uint8_t> pixels;
     if (gsr::hd::compose(*pack, capture.scene, capture.vram, rgb, int(width),
                          int(height), &pixels) > 0)
@@ -10069,6 +10148,7 @@ void offer_hd_frame(const gbarecomp::SceneSnapshot* scene, const std::uint8_t* r
 bool golden_sun_present_override(std::uint8_t* rgb, std::uint32_t width,
                                  std::uint32_t height) {
     gbarecomp::hd_frame_withdraw();
+    g_gpu_hd_delivered = false;
     auto frame = gbarecomp::FrameHistory::capture();
     frame.battle_2x = battle_speed_indicator_visible();
     const gba::GbaPpu* ppu = gbarecomp::active_ppu();
@@ -10094,6 +10174,15 @@ bool golden_sun_present_override(std::uint8_t* rgb, std::uint32_t width,
         g_history.report_notice_showing(runtime_current_frame());
     bool drawn = gpu_field_present_override(rgb, width, height, frame,
                                             held || gsr::qol::menu.showing, !cpu_paint);
+    if (auto* raster = gbarecomp::active_ppu()) {
+        // Keep the exact hardware path until the GPU has drawn successfully.
+        // A declined frame can still use its latched scanline registers and
+        // graphics rather than showing the previous framebuffer.
+        if (!drawn && raster->materialize_latched_raster())
+            std::memcpy(rgb, raster->latched_framebuffer(), raster->render_bytes());
+        raster->set_lazy_expanded_raster(drawn && raster->view_expanded() &&
+                                        !gpu_field_only_enabled());
+    }
     const bool direct = gbarecomp::gpu_present_current() != nullptr;
     if (!frame.scene && gpu_field_capture_valid()) {
         frame.scene = g_gpu_field_capture;
@@ -10166,7 +10255,24 @@ bool golden_sun_present_override(std::uint8_t* rgb, std::uint32_t width,
     if (question) cheat_menu_paint(rgb, width, height);
     // Last, so it is made from the picture as it will be shown. A phone's
     // direct-from-card picture has no copy here to work from.
-    if (!direct) offer_hd_frame(shown_scene.get(), rgb, width, height);
+    if (g_gpu_hd_delivered) {
+        // Carry CPU-painted HUD pixels across without resizing the scene on
+        // the CPU. The battle sprites are already part of the GPU picture.
+        constexpr int scale = gsr::hd::kScale;
+        const auto row = std::size_t(width) * scale * 3;
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const auto* source = rgb + (std::size_t(y) * width + x) * 3;
+                auto* destination = g_gpu_hd_rgb.data() + y * scale * row + x * scale * 3;
+                if (!std::memcmp(source, destination, 3)) continue;
+                for (int sy = 0; sy < scale; ++sy)
+                    for (int sx = 0; sx < scale; ++sx)
+                        std::memcpy(destination + sy * row + sx * 3, source, 3);
+            }
+        gbarecomp::hd_frame_offer(rgb, width, height, scale, g_gpu_hd_rgb);
+    } else if (!direct) {
+        offer_hd_frame(shown_scene.get(), rgb, width, height);
+    }
     return drawn || battle || hp_bar || panel.open || files || travel || radial || notice || question;
 }
 

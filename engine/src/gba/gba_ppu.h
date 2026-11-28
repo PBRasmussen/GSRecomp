@@ -277,6 +277,11 @@ public:
     // calling this, the PPU behaves exactly as before.
     void set_native_raster_enabled(bool on) { native_raster_enabled_ = on; }
     bool native_raster_enabled() const { return native_raster_enabled_; }
+    // Expanded GPU-first presentation records the console rows, then draws
+    // the software fallback from the VBlank latch only if it is needed.
+    void set_lazy_expanded_raster(bool enabled) { lazy_expanded_raster_ = enabled; }
+    bool latched_raster_pending() const { return latched_raster_pending_; }
+    bool materialize_latched_raster();
 
     // GBA affine backgrounds keep hidden reference coordinates. Writes to
     // BG2X/Y or BG3X/Y reload the corresponding hidden coordinate; each
@@ -334,6 +339,8 @@ private:
     uint64_t latched_native_rows_frame_ = 0;
     // GoldenSunRecomp edit, see set_native_raster_enabled().
     bool native_raster_enabled_ = true;
+    bool lazy_expanded_raster_ = false;
+    bool latched_raster_pending_ = false;
     std::array<LineIo, kScreenHeight> latched_native_line_io_{};
     std::array<bool, kScreenHeight> latched_native_line_io_valid_{};
     bool has_latched_native_state_ = false;

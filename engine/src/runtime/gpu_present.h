@@ -1,4 +1,4 @@
-// Present the field renderer's texture directly on Android.
+// Present the field renderer's texture directly where supported.
 //
 // Skip the GPU-to-CPU readback and blend flicker on the GPU using the
 // same rule as temporal_blend.h. Tensor G4 profile (14 November 2026):
@@ -9,7 +9,7 @@
 // 2x interpolation, native-scale textures and smooth scaling use the
 // readback path.
 //
-// Desktop builds compile stubs: nothing is ever offered and nothing changes.
+// Desktop OpenGL also accepts explicitly opted-in textures without a readback.
 #pragma once
 
 #include <algorithm>
@@ -27,11 +27,12 @@ struct GpuPresentFrame {
     unsigned texture = 0;  // RGBA8, GL rows bottom-up
     int width = 0;
     int height = 0;
+    int scale = 1;          // texture pixels per logical pixel
 };
 
 // Window, once per present: whether the next frame may come as a texture.
 void gpu_present_set_accepting(bool accepting);
-bool gpu_present_accepting();
+bool gpu_present_accepting(bool desktop_opt_in = false);
 
 // Offer or withdraw a texture for this frame, including repeated
 // presents under enhanced timing.

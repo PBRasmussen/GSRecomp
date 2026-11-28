@@ -2,6 +2,9 @@
 """4x sprite artwork for The Broken Seal (prototype). Run from the repo root.
 
   py scripts/hd/hd_sprites.py extract   make local/hd/base from your ROM
+  py scripts/hd/hd_sprites.py battle    extract enemy sheets and Isaac/Garet base frames
+  py scripts/hd/hd_sprites.py battle-identify local/hd/battle.bin
+                                         show party frame IDs recorded by the game
   py scripts/hd/hd_sprites.py snapshot local/hd/battle.bin
                                          one sheet per sprite on screen in a
                                          memory snapshot (battle sprites)
@@ -16,6 +19,7 @@ import argparse, functools, json, pathlib, struct, sys, zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import rom_sprites as rs
+import battle_sprites as bs
 
 try:
     from PIL import Image, ImageChops
@@ -27,24 +31,30 @@ SCALE = 4        # replacement size
 SHEET = 8        # base sheets are enlarged this much
 COLUMNS, ROWS = 4, 2
 MAGENTA = (255, 0, 255)
+PARTY_BATTLE = {300: "isaac", 301: "garet"}
 # Isaac standing, then his walk towards the camera, in animation order.
 EXTRA_PAGES = {0: {"walk_front": [3, 58, 33, 38, 43, 48, 53]}}
 
 
-def frame_image(rom, pixels, width, height):
+def frame_image(rom, pixels, width, height, palette=rs.PALETTE):
     image = Image.new("RGB", (width, height), MAGENTA)
-    image.putdata([tuple(rs.colour(rom, p)[:3]) if p else MAGENTA for p in pixels])
+    image.putdata([tuple(rs.colour(rom, p, palette)[:3]) if p else MAGENTA for p in pixels])
     return image
 
 
-def write_page(rom, folder, name, sprite, ids, frames, width, height):
+def write_page(rom, folder, name, sprite, ids, frames, width, height, *,
+               asset=None, party=False, palette=rs.PALETTE):
     page = Image.new("RGB", (width * COLUMNS, height * ROWS), MAGENTA)
     for n, i in enumerate(ids):
-        page.paste(frame_image(rom, frames[i], width, height),
+        page.paste(frame_image(rom, frames[i], width, height, palette),
                    (n % COLUMNS * width, n // COLUMNS * height))
     page.resize((page.width * SHEET, page.height * SHEET), Image.NEAREST).save(folder / f"{name}.png")
-    (folder / f"{name}.json").write_text(json.dumps(
-        {"sprite": sprite, "frames": ids, "columns": COLUMNS, "rows": ROWS}))
+    manifest = {"sprite": sprite, "frames": ids, "columns": COLUMNS, "rows": ROWS}
+    if asset is not None:
+        manifest["battle_asset"] = asset
+    if party:
+        manifest["party_base"] = True
+    (folder / f"{name}.json").write_text(json.dumps(manifest))
 
 
 def extract(rom, wanted):
@@ -75,6 +85,30 @@ def extract(rom, wanted):
     (HD / "x4").mkdir(parents=True, exist_ok=True)
     print(f"\n{sprites} sprites, {pages} sheets in {(HD / 'base').resolve()}")
     print(f"{len(skipped)} IDs skipped (empty or an unsupported format).")
+
+
+def extract_battle(rom, wanted):
+    listed = dict(bs.assets(rom))
+    available = listed.keys() | PARTY_BATTLE.keys()
+    missing = set(wanted or ()) - available
+    if missing:
+        sys.exit(f"No known battle animation assets for sprite IDs: {sorted(missing)}")
+    for sprite in sorted(wanted if wanted is not None else available):
+        asset = listed.get(sprite)
+        if sprite in PARTY_BATTLE:
+            width, height, frames = bs.party_frames(rom, sprite)
+            folder = HD / "base" / f"battle_{PARTY_BATTLE[sprite]}"
+        else:
+            width, height, frames = bs.frames(rom, sprite, asset)
+            folder = HD / "base" / f"battle_{sprite:03d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        ids = list(frames)
+        page_size = COLUMNS * ROWS
+        for start in range(0, len(ids), page_size):
+            write_page(rom, folder, f"page_{start // page_size:03d}", sprite,
+                       ids[start:start + page_size], frames, width, height,
+                       asset=asset, party=sprite in PARTY_BATTLE)
+        print(f"battle sprite {sprite}: {width}x{height}, {len(frames)} frames")
 
 
 def snapshot_sprites(data):
@@ -249,13 +283,27 @@ def pack(find_rom, minimum):
         else:
             rom = find_rom()
             sprite = m["sprite"]
-            if sprite not in cache:
-                width, height, frames = rs.sprite_frames(rom, sprite)
+            asset = m.get("battle_asset")
+            party = m.get("party_base", False)
+            key = (sprite, asset, party)
+            if key not in cache:
+                if party:
+                    width, height, frames = bs.party_frames(rom, sprite)
+                elif asset is None:
+                    width, height, frames = rs.sprite_frames(rom, sprite)
+                else:
+                    width, height, frames = bs.frames(rom, sprite, asset)
                 palette = sorted({p for f in frames.values() for p in f if p})
-                cache[sprite] = width, height, frames, palette
-            width, height, frames, palette = cache[sprite]
+                cache[key] = width, height, frames, palette
+            width, height, frames, palette = cache[key]
             colour = functools.partial(rs.colour, rom)
-            chosen = [(i, sprite * 1000 + i) for i in m["frames"]]
+            if party:
+                base_id = 0x20000000 | sprite << 8  # layered party template
+            elif asset is not None:
+                base_id = 0x40000000 | sprite << 8
+            else:
+                base_id = sprite * 1000
+            chosen = [(i, base_id + i) for i in m["frames"] if any(frames[i])]
         sheet = Image.open(path).convert("RGB")
         want = m["columns"] * width / (m["rows"] * height)
         if abs(sheet.width / sheet.height / want - 1) > 0.03:
@@ -286,8 +334,8 @@ def pack(find_rom, minimum):
 def main():
     args = argparse.ArgumentParser(description=__doc__,
                                    formatter_class=argparse.RawDescriptionHelpFormatter)
-    args.add_argument("command", choices=("extract", "snapshot", "pack"))
-    args.add_argument("file", nargs="?", help="snapshot file, for 'snapshot'")
+    args.add_argument("command", choices=("extract", "battle", "battle-identify", "snapshot", "pack"))
+    args.add_argument("file", nargs="?", help="memory snapshot for 'snapshot' or 'battle-identify'")
     args.add_argument("--rom", help="ROM path (default: search ROMs/)")
     args.add_argument("--id", type=int, action="append", help="extract only this sprite ID")
     args.add_argument("--min-overlap", type=float, default=0.75)
@@ -295,6 +343,16 @@ def main():
     find_rom = functools.lru_cache(None)(lambda: rs.find_rom(a.rom)[1])
     if a.command == "extract":
         extract(find_rom(), a.id if a.id is not None else range(rs.MAX_SPRITES))
+    elif a.command == "battle":
+        extract_battle(find_rom(), a.id)
+    elif a.command == "battle-identify":
+        if not a.file:
+            args.error("battle-identify needs a memory snapshot")
+        matches = list(bs.party_objects(pathlib.Path(a.file).read_bytes(), find_rom(), PARTY_BATTLE))
+        for slot, sprite, frame in matches:
+            print(f"OAM {slot}: {PARTY_BATTLE[sprite].title()} (sprite {sprite}, frame {frame})")
+        if not matches:
+            print("No Isaac or Garet battle objects found.")
     elif a.command == "snapshot":
         if not a.file:
             sys.exit("Name the snapshot file, for example local/hd/battle.bin")
