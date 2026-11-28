@@ -9148,9 +9148,42 @@ struct GpuPresentation {
 };
 gbarecomp::TextureReadbackQueue<GpuPresentation> g_gpu_readback;
 std::shared_ptr<const gsr::GpuFieldCapture> g_world_settled_capture;
+// HD party battle frames (prepare_party_hd_objects): when the GPU renderer
+// drew at gsr::hd::kScale and the picture came back through the readback,
+// g_gpu_hd_rgb holds it (RGB888, kScale times the native size) and
+// g_gpu_hd_delivered is set for this present.
 std::vector<std::uint8_t> g_gpu_hd_rgb;
 bool g_gpu_hd_delivered = false;
 gsr::hd::Pack* hd_sprite_pack();
+
+// The native picture from the 4x one: the top-left texel of each block.
+// Everything the runner paints afterwards works on this, as before.
+void gpu_hd_sample_native(std::uint8_t* rgb, std::uint32_t width, std::uint32_t height) {
+    constexpr std::size_t k = gsr::hd::kScale;
+    const std::size_t hd_row = std::size_t(width) * k * 3;
+    for (std::uint32_t y = 0; y < height; ++y)
+        for (std::uint32_t x = 0; x < width; ++x)
+            std::memcpy(rgb + (std::size_t(y) * width + x) * 3,
+                        g_gpu_hd_rgb.data() + y * k * hd_row + x * k * 3, 3);
+}
+
+// After painting: every native pixel that no longer equals the texel it was
+// sampled from (gpu_hd_sample_native) was painted over by the runner, so it
+// replaces its whole block. The HD sprites elsewhere are kept.
+void gpu_hd_carry_native_paint(const std::uint8_t* rgb, std::uint32_t width,
+                               std::uint32_t height) {
+    constexpr std::size_t k = gsr::hd::kScale;
+    const std::size_t hd_row = std::size_t(width) * k * 3;
+    for (std::uint32_t y = 0; y < height; ++y)
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const std::uint8_t* source = rgb + (std::size_t(y) * width + x) * 3;
+            std::uint8_t* block = g_gpu_hd_rgb.data() + y * k * hd_row + x * k * 3;
+            if (!std::memcmp(source, block, 3)) continue;
+            for (std::size_t sy = 0; sy < k; ++sy)
+                for (std::size_t sx = 0; sx < k; ++sx)
+                    std::memcpy(block + sy * hd_row + sx * 3, source, 3);
+        }
+}
 
 bool draw_gpu_field_capture(gsr::FieldSceneRenderer& renderer,
                             const gsr::GpuFieldCapture& capture,
@@ -9681,66 +9714,107 @@ bool gpu_field_paint_refused(std::uint8_t* rgb, std::uint32_t width,
 
 // Better Field Psy (settings page two), defined with the other options below.
 
-// The party draw list links the displayed OAM attributes with the game's
-// current base-layer frame. These offsets are verified for the USA ROM.
+// HD party battle bodies (pack frames with gsr::hd::kPartyBaseId IDs), drawn
+// by the GPU renderer at 4x. A party member's battle object is the base body
+// plus equipment and shadow, composited by the game into one 64x64 8bpp OBJ,
+// so it cannot be matched by its pixels the way compose() matches sprites.
+// Instead the game's own records say which body frame each OBJ shows.
+// Measured on the USA/Europe ROM only:
+//   [kPartyDrawList]  first of the party's linked battle draw records:
+//                     +0 next record, +28 OBJ VRAM grant owner, +40 body layer
+//   body layer        +0 sprite ID, +8 frame table (ROM), +22 frame index
+// Grants are battle_sprite_memory.h's table: u16 size, u16 byte offset.
+constexpr std::uint32_t kPartyDrawList = 0x03001E60u;
+constexpr std::uint32_t kObjGrants = 0x03001B10u;  // = sprites::kGrants
+constexpr unsigned kObjGrantOwners = 0x60u;
+constexpr std::uint32_t kPartyBodyGrantBytes = 0x1000u;  // one 64x64 8bpp OBJ
+constexpr int kPartyMaxMembers = 4;
+
+// Uploads the HD body for each party OBJ found this frame. False when this
+// is not a battle (the renderer then draws at native size).
 bool prepare_party_hd_objects(gsr::FieldSceneRenderer& renderer,
                              const gsr::GpuFieldCapture& capture, const gsr::hd::Pack& pack) {
-    const auto read = [](const auto& bytes, std::size_t at, unsigned count) {
+    constexpr std::uint32_t kEwram = 0x02000000u, kEwramEnd = 0x02040000u;
+    constexpr std::uint32_t kIwram = 0x03000000u;
+    constexpr std::uint32_t kRomBase = 0x08000000u;
+    const auto read = [](const std::uint8_t* bytes, std::size_t size, std::size_t at,
+                         unsigned count) {
         std::uint32_t value = 0;
-        if (at > bytes.size() || count > bytes.size() - at) return value;
+        if (!bytes || at > size || count > size - at) return value;
         for (unsigned i = 0; i < count; ++i) value |= std::uint32_t(bytes[at + i]) << (8 * i);
         return value;
     };
-    if (!gs::usa_europe_rom() || !read(capture.iwram, 0x1F00, 4)) return false;
-    constexpr std::uint32_t ewram_base = 0x02000000u;
-    constexpr std::uint32_t ewram_end = 0x02040000u;
-    constexpr int size = 64, scale = gsr::hd::kScale, hd_size = size * scale;
-    std::uint32_t node = read(capture.iwram, 0x1E60, 4);
-    std::array<std::uint8_t, hd_size * hd_size> pixels;
-    std::vector<std::uint8_t> native;
+    const auto iwram = [&](std::uint32_t address, unsigned count) {
+        return read(capture.iwram.data(), capture.iwram.size(), address - kIwram, count);
+    };
+    const auto ewram = [&](std::uint32_t address, unsigned count) {
+        return read(capture.ewram.data(), capture.ewram.size(), address - kEwram, count);
+    };
+    const auto in_ewram = [&](std::uint32_t address, std::uint32_t bytes) {
+        return address >= kEwram && address <= kEwramEnd - bytes;
+    };
+    if (!gs::usa_europe_rom() ||
+        !iwram(gsr::battle_speed::kBattleHeapSlot, 4)) return false;
+
+    constexpr int scale = gsr::hd::kScale;
+    std::vector<std::uint8_t> pixels, native;
     std::array<bool, gsr::FieldScene::kObjects> assigned{};
-    for (int member = 0; member < 4 && node >= ewram_base && node <= ewram_end - 44; ++member) {
-        const auto record = node - ewram_base;
-        const auto layer = read(capture.ewram, record + 40, 4);
-        node = read(capture.ewram, record, 4);
-        if (layer < ewram_base || layer > ewram_end - 24) continue;
-        const auto body = layer - ewram_base;
-        const auto sprite = read(capture.ewram, body, 2);
-        const auto frame = read(capture.ewram, body + 22, 1);
-        if (sprite != 300 && sprite != 301) continue;
-        const auto id = 0x20000000u | (sprite << 8) | frame;
+    std::uint32_t node = iwram(kPartyDrawList, 4);
+    for (int member = 0; member < kPartyMaxMembers && in_ewram(node, 44); ++member) {
+        const std::uint32_t record = node;
+        node = ewram(record, 4);
+        const std::uint32_t body = ewram(record + 40, 4);
+        if (!in_ewram(body, 24)) continue;
+        const unsigned sprite = ewram(body, 2);
+        const unsigned frame = ewram(body + 22, 1);
+        const auto id = gsr::hd::party_base_id(sprite, frame);
         const auto match = std::find_if(pack.frames.begin(), pack.frames.end(),
-            [id](const auto& f) { return f.id == id && f.width == 64 && f.height == 64; });
+            [id](const auto& f) { return f.id == id; });
         if (match == pack.frames.end()) continue;
-        const auto rom_table = read(capture.ewram, body + 8, 4);
-        if (rom_table != (sprite == 300 ? 0x082DDC74u : 0x082E7A1Cu)) continue;
-        const auto owner = read(capture.ewram, record + 28, 4);
-        if (owner >= 96 || read(capture.iwram, 0x1B10 + owner * 4, 2) != 0x1000) continue;
-        const auto offset = read(capture.iwram, 0x1B12 + owner * 4, 2);
+        // The layer must play this sprite's own ROM frame table; otherwise the
+        // frame index means something else (a borrowed or swapped animation).
+        const std::uint32_t table = read(capture.rom, capture.rom_bytes,
+            GS_ROM(0x08185024u) - kRomBase + sprite * 20u + 12u, 4);
+        if (!table || ewram(body + 8, 4) != table) continue;
+        const unsigned owner = ewram(record + 28, 4);
+        if (owner >= kObjGrantOwners ||
+            iwram(kObjGrants + owner * 4, 2) != kPartyBodyGrantBytes) continue;
+        const unsigned offset = iwram(kObjGrants + owner * 4 + 2, 2);
         if (offset == 0xFFFFu || offset % 32 != 0) continue;
+        const int w = match->width, h = match->height, hd_w = w * scale;
         for (int slot = 0; slot < gsr::FieldScene::kObjects; ++slot) {
             const auto& object = capture.scene.objects[slot];
             if (assigned[slot] || !object.present || object.window || object.mosaic ||
-                object.width != size || object.height != size || object.palette >= 0 ||
+                object.width != w || object.height != h || object.palette >= 0 ||
                 object.tile != offset / 32)
                 continue;
             if (!gsr::hd::object_indices(capture.scene, object, capture.vram, &native)) continue;
-            // Assemble one complete replacement texture. Pixels not in the
-            // base layer belong to the game's equipment, effects or shadow.
-            for (int y = 0; y < hd_size; ++y)
-                for (int x = 0; x < hd_size; ++x) {
-                    const int i = (y / scale) * size + x / scale;
-                    const auto base = match->original[i];
+            // The OBJ must really show this body frame: most of the body's
+            // pixels unchanged (equipment covers some of them). This rejects
+            // a frame index that ran ahead of the uploaded tiles.
+            int body_pixels = 0, kept = 0;
+            for (int i = 0; i < w * h; ++i) {
+                if (!match->original[i]) continue;
+                ++body_pixels;
+                kept += native[i] == match->original[i];
+            }
+            if (kept * 2 < body_pixels) break;
+            // Pixels that differ from the body are the game's equipment,
+            // effects or shadow: keep them, enlarged.
+            pixels.resize(std::size_t(hd_w) * h * scale);
+            for (int y = 0; y < h * scale; ++y)
+                for (int x = 0; x < hd_w; ++x) {
+                    const int i = (y / scale) * w + x / scale;
                     const auto actual = native[i];
-                    pixels[y * hd_size + x] = actual && actual != base
-                        ? actual : match->replacement[y * hd_size + x];
+                    pixels[std::size_t(y) * hd_w + x] = actual && actual != match->original[i]
+                        ? actual : match->replacement[std::size_t(y) * hd_w + x];
                 }
-            assigned[slot] = renderer.upload_hd_object(slot, object.tile, pixels.data());
+            assigned[slot] = renderer.upload_hd_object(slot, object.tile, w, h, pixels.data());
             break;
         }
     }
-    // Keep the same presentation size while a fighter leaves the screen or
-    // a transition briefly publishes no OAM slot for its grant.
+    // Stay at 4x for the whole battle, also while no party OBJ is matched
+    // (a fighter off screen, a transition), so the picture size is stable.
     return true;
 }
 
@@ -9750,8 +9824,7 @@ bool draw_gpu_field_capture(gsr::FieldSceneRenderer& renderer,
                             bool side_picture, bool allow_hd) {
     renderer.clear_hd_objects();
     const auto* pack = allow_hd ? hd_sprite_pack() : nullptr;
-    const bool hd = pack && std::any_of(pack->frames.begin(), pack->frames.end(),
-        [](const auto& frame) { return frame.party_base(); }) &&
+    const bool hd = pack && pack->has_party_base &&
         prepare_party_hd_objects(renderer, capture, *pack);
     if (!renderer.set_output_size(static_cast<int>(width),
                                   static_cast<int>(height), hd ? gsr::hd::kScale : 1)) return false;
@@ -10001,11 +10074,7 @@ bool gpu_field_present_override(std::uint8_t* rgb, std::uint32_t width,
             ? gpu_field_paint_refused(rgb, width, height, "GPU readback failed") : false;
     }
     if (raster_scale > 1) {
-        for (std::uint32_t y = 0; y < height; ++y)
-            for (std::uint32_t x = 0; x < width; ++x)
-                std::memcpy(rgb + (std::size_t(y) * width + x) * 3,
-                    g_gpu_hd_rgb.data() + (std::size_t(y * raster_scale) * raster_w +
-                                           x * raster_scale) * 3, 3);
+        gpu_hd_sample_native(rgb, width, height);
         g_gpu_hd_delivered = true;
     } else {
         world_map_margin_hold(rgb, width, height, renderer, surface,
@@ -10195,6 +10264,8 @@ bool golden_sun_present_override(std::uint8_t* rgb, std::uint32_t width,
         frame.rgb.clear();
         frame.held_frame = true;
         drawn = true;
+        // The 4x picture is of this frame, not the held one.
+        g_gpu_hd_delivered = false;
     }
     const bool battle = frame.battle_2x;
     const auto shown_scene = frame.scene;  // `frame` is moved away below
@@ -10256,20 +10327,10 @@ bool golden_sun_present_override(std::uint8_t* rgb, std::uint32_t width,
     // Last, so it is made from the picture as it will be shown. A phone's
     // direct-from-card picture has no copy here to work from.
     if (g_gpu_hd_delivered) {
-        // Carry CPU-painted HUD pixels across without resizing the scene on
-        // the CPU. The battle sprites are already part of the GPU picture.
-        constexpr int scale = gsr::hd::kScale;
-        const auto row = std::size_t(width) * scale * 3;
-        for (std::uint32_t y = 0; y < height; ++y)
-            for (std::uint32_t x = 0; x < width; ++x) {
-                const auto* source = rgb + (std::size_t(y) * width + x) * 3;
-                auto* destination = g_gpu_hd_rgb.data() + y * scale * row + x * scale * 3;
-                if (!std::memcmp(source, destination, 3)) continue;
-                for (int sy = 0; sy < scale; ++sy)
-                    for (int sx = 0; sx < scale; ++sx)
-                        std::memcpy(destination + sy * row + sx * 3, source, 3);
-            }
-        gbarecomp::hd_frame_offer(rgb, width, height, scale, g_gpu_hd_rgb);
+        // The GPU drew the battle at 4x; bring across what was painted on the
+        // native picture since (HP bar, menus) and offer the 4x copy.
+        gpu_hd_carry_native_paint(rgb, width, height);
+        gbarecomp::hd_frame_offer(rgb, int(width), int(height), gsr::hd::kScale, g_gpu_hd_rgb);
     } else if (!direct) {
         offer_hd_frame(shown_scene.get(), rgb, width, height);
     }

@@ -1449,10 +1449,12 @@ const char* kObjectFragment =
     "      vec2 d = p - u_box * 0.5;\n"
     "      p = vec2(dot(u_transform_pd.xy, d), dot(u_transform_pd.zw, d)) + u_size * 0.5;\n"
     "    }\n"
+    // The HD texture holds the object at 4x, unflipped (upload_hd_object).
+    "    ivec2 hd_size = ivec2(u_size) * 4;\n"
     "    ivec2 texel = ivec2(floor(p * 4.0));\n"
-    "    if (any(lessThan(texel, ivec2(0))) || any(greaterThanEqual(texel, ivec2(256)))) discard;\n"
-    "    if (u_hflip != 0) texel.x = 255 - texel.x;\n"
-    "    if (u_vflip != 0) texel.y = 255 - texel.y;\n"
+    "    if (any(lessThan(texel, ivec2(0))) || any(greaterThanEqual(texel, hd_size))) discard;\n"
+    "    if (u_hflip != 0) texel.x = hd_size.x - 1 - texel.x;\n"
+    "    if (u_vflip != 0) texel.y = hd_size.y - 1 - texel.y;\n"
     "    index = int(texelFetch(u_hd_objects, texel + ivec2(0, u_hd_row - 1), 0).r);\n"
     "    if (index == 0) discard;\n"
     "  } else {\n"
@@ -1937,22 +1939,31 @@ bool FieldSceneRenderer::init(gbarecomp::GpuSurface* surface) {
     return true;
 }
 
-bool FieldSceneRenderer::upload_hd_object(int slot, unsigned tile, const std::uint8_t* pixels) {
-    if (!ready_ || slot < 0 || slot >= FieldScene::kObjects || hd_object_count_ >= 4)
+bool FieldSceneRenderer::upload_hd_object(int slot, unsigned tile, int width, int height,
+                                          const std::uint8_t* pixels) {
+    constexpr int kCell = kHdObjectMaxSize * kHdObjectScale;
+    if (!ready_ || slot < 0 || slot >= FieldScene::kObjects ||
+        hd_object_count_ >= kHdObjectMax || width <= 0 || height <= 0 ||
+        width > kHdObjectMaxSize || height > kHdObjectMaxSize)
         return false;
     if (!hd_objects_)
-        hd_objects_ = surface_->create_texture(256, 1024,
+        hd_objects_ = surface_->create_texture(kCell, kCell * kHdObjectMax,
                                                gbarecomp::GpuTextureFormat::R8UI, false);
     if (!hd_objects_) return false;
-    const int row = 256 * hd_object_count_++;
-    surface_->update_texture(hd_objects_, 0, row, 256, 256, pixels);
+    // One cell per object, stacked vertically; the shader reads the top-left
+    // width*4 x height*4 of its cell.
+    const int row = kCell * hd_object_count_++;
+    surface_->update_texture(hd_objects_, 0, row, width * kHdObjectScale,
+                             height * kHdObjectScale, pixels);
     hd_object_rows_[slot] = row;
     hd_object_tiles_[slot] = tile;
     return true;
 }
 
 bool FieldSceneRenderer::set_output_size(int width, int height, int scale) {
-    if (!ready_ || !surface_) return false;
+    // Reported by declined_reason() if any step below fails.
+    declined_ = "the output size was refused";
+    if (!ready_ || !surface_ || scale < 1) return false;
     const int raster_w = width * scale, raster_h = height * scale;
     if (!surface_->set_target_size(raster_w, raster_h)) return false;
     if (prof().margin_scroll_rows && row_io_rows_ != FieldScene::kRows + height) {
@@ -1992,6 +2003,7 @@ bool FieldSceneRenderer::set_output_size(int width, int height, int scale) {
     output_w_ = width;
     output_h_ = height;
     output_scale_ = scale;
+    declined_ = nullptr;
     return true;
 }
 
@@ -4239,7 +4251,7 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
         surface_->set_uniform_int(object_, "u_eight_bit", O.palette < 0 ? 1 : 0);
         surface_->set_uniform_int(object_, "u_hflip", O.hflip ? 1 : 0);
         surface_->set_uniform_int(object_, "u_vflip", O.vflip ? 1 : 0);
-        const int hd_row = output_scale_ == 4 && !extra && hd_objects_ &&
+        const int hd_row = output_scale_ == kHdObjectScale && !extra && hd_objects_ &&
             hd_object_tiles_[slot] == O.tile
             ? hd_object_rows_[slot] : -1;
         surface_->set_uniform_int(object_, "u_hd_row", hd_row + 1);

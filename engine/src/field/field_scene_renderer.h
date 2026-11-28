@@ -59,9 +59,16 @@ public:
     // the whole exercise.
     bool set_output_size(int width, int height, int scale = 1);
     int output_scale() const { return output_scale_; }
-    // One complete 256x256 indexed texture per substituted party object.
+    // Replacement artwork for whole objects, drawn when the output scale is
+    // kHdObjectScale: `pixels` is the object's art at 4x (width*4 x height*4
+    // object-palette indices, unflipped, 0 clear). It applies to OAM `slot`
+    // while that slot still shows `tile`. Cleared before each frame's uploads.
+    static constexpr int kHdObjectScale = 4;
+    static constexpr int kHdObjectMaxSize = 64;
+    static constexpr int kHdObjectMax = 4;
     void clear_hd_objects() { hd_object_rows_.fill(-1); hd_object_count_ = 0; }
-    bool upload_hd_object(int slot, unsigned tile, const std::uint8_t* pixels);
+    bool upload_hd_object(int slot, unsigned tile, int width, int height,
+                          const std::uint8_t* pixels);
 
     // Uploads video memory and palettes. Call when they have changed; the
     // renderer does not guess. `vram_bytes` is normally 96 KB.

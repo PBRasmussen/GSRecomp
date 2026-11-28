@@ -32,6 +32,22 @@ namespace gsr::hd {
 constexpr int kScale = 4;
 constexpr int kMinMatchedPixels = 32;  // fewer could match by accident
 
+// Frame IDs in a pack; scripts/hd/hd_sprites.py writes the same values.
+//   sprite * 1000 + frame                field sprite frames
+//   kPartyBaseId  | sprite << 8 | frame  party battle bodies (drawn by the GPU
+//                                        renderer, never matched by compose)
+//   kBattleAssetId | colour variant << 20 | sprite << 8 | frame
+//                                        enemy battle animation assets
+//   kSnapshotId   | CRC                  sprites taken from a memory snapshot
+constexpr std::uint32_t kIdKindMask = 0xE0000000u;
+constexpr std::uint32_t kPartyBaseId = 0x20000000u;
+constexpr std::uint32_t kBattleAssetId = 0x40000000u;
+constexpr std::uint32_t kSnapshotId = 0x80000000u;
+
+constexpr std::uint32_t party_base_id(unsigned sprite, unsigned frame) {
+    return kPartyBaseId | sprite << 8 | frame;
+}
+
 struct Frame {
     std::uint32_t id = 0;
     int width = 0, height = 0;
@@ -40,7 +56,7 @@ struct Frame {
     bool reported = false;
 
     // Party frames are stored before the game adds equipment and shadows.
-    bool party_base() const { return (id & 0xE0000000u) == 0x20000000u; }
+    bool party_base() const { return (id & kIdKindMask) == kPartyBaseId; }
 };
 
 // What an object's artwork turned out to be, so each is searched for once.
@@ -52,6 +68,7 @@ struct Match {
 struct Pack {
     std::vector<Frame> frames;
     std::unordered_map<std::uint64_t, Match> seen;
+    bool has_party_base = false;  // any Frame::party_base(), set by load_pack
 };
 
 // False (pack left empty) on a missing or malformed file.
@@ -87,6 +104,8 @@ inline bool load_pack(const char* path, Pack* pack) {
     }
     std::fclose(f);
     if (!ok) pack->frames.clear();
+    pack->has_party_base = std::any_of(pack->frames.begin(), pack->frames.end(),
+                                       [](const Frame& frame) { return frame.party_base(); });
     return ok;
 }
 

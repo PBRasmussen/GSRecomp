@@ -3,26 +3,40 @@ import struct
 
 import rom_sprites as rs
 
+# GBARECOMP_MEM_DUMP layout: EWRAM, IWRAM, IO, palette, VRAM, OAM.
+SNAPSHOT_BYTES = 0x40000 + 0x8000 + 0x400 + 0x400 + 0x18000 + 0x400
+SNAPSHOT_IWRAM = 0x40000
+SNAPSHOT_OAM = SNAPSHOT_BYTES - 0x400
+EWRAM, EWRAM_END, IWRAM = 0x02000000, 0x02040000, 0x03000000
+# Same addresses as prepare_party_hd_objects in The Broken Seal's
+# runner_main.cpp (USA/Europe): battle heap slot, party draw list, OBJ grants.
+BATTLE_HEAP_SLOT = 0x03001F00
+PARTY_DRAW_LIST = 0x03001E60
+OBJ_GRANTS = 0x03001B10
+OBJ_GRANT_OWNERS = 0x60
+PARTY_BODY_GRANT_BYTES = 0x1000
+
 
 def party_objects(snapshot, rom, party_sprites):
     """Yield (OAM slot, sprite ID, frame index) from battle object state."""
-    if len(snapshot) != 0x60C00:
+    if len(snapshot) != SNAPSHOT_BYTES:
         raise ValueError("expected a GBARECOMP_MEM_DUMP snapshot")
-    if not rs.u32(snapshot, 0x41F00):  # no battle heap
+    iwram = lambda address: SNAPSHOT_IWRAM + address - IWRAM
+    if not rs.u32(snapshot, iwram(BATTLE_HEAP_SLOT)):  # not in a battle
         return
-    # 03001E60 holds the list of linked party draw records in this ROM.
-    # Each record points to its body layer and owns an OBJ VRAM grant.
-    # The grant identifies OAM even when its copied position has changed.
-    address = rs.u32(snapshot, 0x41E60)
+    # A linked list of party draw records: +0 next, +28 OBJ VRAM grant owner,
+    # +40 body layer (+0 sprite, +8 ROM frame table, +22 frame). The grant
+    # identifies the OAM slot even when its copied position has changed.
+    address = rs.u32(snapshot, iwram(PARTY_DRAW_LIST))
     visited = set()
-    while 0x02000000 <= address <= 0x02040000 - 44 and address not in visited:
+    while EWRAM <= address <= EWRAM_END - 44 and address not in visited:
         visited.add(address)
-        record = address - 0x02000000
+        record = address - EWRAM
         address = rs.u32(snapshot, record)
         body = rs.u32(snapshot, record + 40)
-        if not 0x02000000 <= body <= 0x02040000 - 24:
+        if not EWRAM <= body <= EWRAM_END - 24:
             continue
-        body -= 0x02000000
+        body -= EWRAM
         sprite = rs.u16(snapshot, body)
         if sprite not in party_sprites:
             continue
@@ -32,13 +46,13 @@ def party_objects(snapshot, rom, party_sprites):
                 not rs.is_pointer(rom, rs.u32(rom, table - rs.BASE + frame * 4))):
             continue
         owner = rs.u32(snapshot, record + 28)
-        if owner >= 96:
+        if owner >= OBJ_GRANT_OWNERS:
             continue
-        size, offset = struct.unpack_from("<HH", snapshot, 0x41B10 + owner * 4)
-        if size != 0x1000 or offset == 0xFFFF or offset % 32:
+        size, offset = struct.unpack_from("<HH", snapshot, iwram(OBJ_GRANTS) + owner * 4)
+        if size != PARTY_BODY_GRANT_BYTES or offset == 0xFFFF or offset % 32:
             continue
         for slot in range(128):
-            start = 0x60800 + slot * 8
+            start = SNAPSHOT_OAM + slot * 8
             attr0, attr1, attr2 = struct.unpack_from("<HHH", snapshot, start)
             affine = attr0 & 0x100
             if ((not affine and attr0 & 0x200) or attr0 & 0x1000 or
@@ -170,6 +184,55 @@ def party_frames(rom, sprite):
             break
         decoded[index] = decode_pixels(rom, pointer - rs.BASE, width * height)
     raise ValueError(f"invalid frame table for party battle sprite {sprite}")
+
+
+RECORD_COUNT = 512      # Broken Seal sprite records (The Lost Age has 716)
+COLOUR_TABLES = 0x0092B8  # Broken Seal enemy colour variants, 256 bytes each
+
+
+def record_frames(rom, sprite, records=rs.RECORDS, count=RECORD_COUNT):
+    """(width, height, codec, {frame: palette indices}, [errors]) from a
+    sprite record's own frame table. Codec 0 is run-length, 1 the byte-flag
+    unpacker and 3 the field codec. The table stores no length, so it ends
+    where the next record's table starts."""
+    record = records + sprite * 20
+    width, height = rom[record:record + 2]
+    codec, table = rom[record + 10], rs.u32(rom, record + 12)
+    if not width or not height or codec not in (0, 1, 3) or table % 4 or             not rs.is_pointer(rom, table):
+        raise ValueError(f"sprite {sprite} has no frame table this can decode")
+    tables = (rs.u32(rom, records + i * 20 + 12) for i in range(count))
+    end = min((t for t in tables if t > table and t % 4 == 0 and rs.is_pointer(rom, t)),
+              default=table + 1024)
+    size = width * height
+    decoded, errors = {}, []
+    for at in range(table - rs.BASE, end - rs.BASE, 4):
+        pointer = rs.u32(rom, at)
+        if not rs.is_pointer(rom, pointer):
+            break
+        index = (at + rs.BASE - table) // 4
+        offset = pointer - rs.BASE
+        try:
+            if codec == 0:
+                pixels = decode_pixels(rom, offset, size)
+            elif codec == 1:
+                pixels = bytes(unpack(rom, offset, size))
+                if len(pixels) != size:
+                    raise ValueError(f"decoded {len(pixels)} palette indices, expected {size}")
+            else:
+                pixels = rs.decode_frame(rom, offset, width, height)
+            decoded[index] = pixels
+        except ValueError as error:
+            errors.append({"frame": index, "error": str(error)})
+    return width, height, codec, decoded, errors
+
+
+def recolour(rom, frames, variant, colour_tables=COLOUR_TABLES):
+    """An enemy's frames in one of its colour variants (0 = as stored)."""
+    if not variant:
+        return frames
+    start = colour_tables + (variant - 1) * 256
+    table = bytes(rom[start:start + 256])
+    return {i: bytes(pixels).translate(table) for i, pixels in frames.items()}
 
 
 def frames(rom, sprite, asset, records=rs.RECORDS, asset_table=0x320000):

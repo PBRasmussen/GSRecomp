@@ -2,13 +2,16 @@
 """4x sprite artwork for The Broken Seal (prototype). Run from the repo root.
 
   py scripts/hd/hd_sprites.py extract   make local/hd/base from your ROM
-  py scripts/hd/hd_sprites.py battle    extract enemy sheets and Isaac/Garet base frames
+  py scripts/hd/hd_sprites.py battle    extract enemy sheets and party base frames
   py scripts/hd/hd_sprites.py battle-identify local/hd/battle.bin
                                          show party frame IDs recorded by the game
   py scripts/hd/hd_sprites.py snapshot local/hd/battle.bin
                                          one sheet per sprite on screen in a
                                          memory snapshot (battle sprites)
   py scripts/hd/hd_sprites.py pack      build local/hd/sprites.pack from local/hd/x4
+
+scripts/hd/extract_rom_sprites.py exports every sprite in the ROM instead,
+under local/hd/rom_sprites; those sheets pack the same way.
 
 Put a redrawn sheet in local/hd/x4 under the same path as its base sheet.
 Any size works if the grid and proportions are unchanged. Keep the flat
@@ -31,7 +34,13 @@ SCALE = 4        # replacement size
 SHEET = 8        # base sheets are enlarged this much
 COLUMNS, ROWS = 4, 2
 MAGENTA = (255, 0, 255)
-PARTY_BATTLE = {300: "isaac", 301: "garet"}
+# Party battle bodies: 64x64 base frames the game layers equipment over.
+PARTY_BATTLE = {300: "isaac", 301: "garet", 302: "ivan", 303: "mia"}
+# Pack frame IDs; engine/src/field/hd_sprites.h reads the same values.
+FIELD_ID_STRIDE = 1000           # field sprite * 1000 + frame
+PARTY_BASE_ID = 0x20000000       # | sprite << 8 | frame
+BATTLE_ASSET_ID = 0x40000000     # | colour variant << 20 | sprite << 8 | frame
+SNAPSHOT_ID = 0x80000000         # | CRC of the snapshot sprite
 # Isaac standing, then his walk towards the camera, in animation order.
 EXTRA_PAGES = {0: {"walk_front": [3, 58, 33, 38, 43, 48, 53]}}
 
@@ -43,7 +52,7 @@ def frame_image(rom, pixels, width, height, palette=rs.PALETTE):
 
 
 def write_page(rom, folder, name, sprite, ids, frames, width, height, *,
-               asset=None, party=False, palette=rs.PALETTE):
+               asset=None, party=False, palette=rs.PALETTE, extra=None):
     page = Image.new("RGB", (width * COLUMNS, height * ROWS), MAGENTA)
     for n, i in enumerate(ids):
         page.paste(frame_image(rom, frames[i], width, height, palette),
@@ -54,6 +63,7 @@ def write_page(rom, folder, name, sprite, ids, frames, width, height, *,
         manifest["battle_asset"] = asset
     if party:
         manifest["party_base"] = True
+    manifest.update(extra or {})
     (folder / f"{name}.json").write_text(json.dumps(manifest))
 
 
@@ -178,7 +188,7 @@ def snapshot(path):
     (HD / "x4" / path.stem).mkdir(parents=True, exist_ok=True)
     for width, height, pixels in sprites:
         # Field sprite IDs are small, so the top bit keeps these apart.
-        ident = 0x80000000 | zlib.crc32(bytes((width, height)) + pixels) & 0x7FFFFFFF
+        ident = SNAPSHOT_ID | zlib.crc32(bytes((width, height)) + pixels) & 0x7FFFFFFF
         name = f"{width}x{height}_{ident:08x}"
         image = Image.new("RGB", (width, height), MAGENTA)
         image.putdata([tuple(palette[p]) if p else MAGENTA for p in pixels])
@@ -269,11 +279,16 @@ def pack(find_rom, minimum):
     # Page sheets first, so a hand-picked sheet (walk_front) wins for its frames.
     sheets.sort(key=lambda p: (not p.stem.startswith("page_"), str(p)))
     for path in sheets:
-        manifest = (HD / "base" / path.relative_to(HD / "x4")).with_suffix(".json")
-        if not manifest.exists():
+        relative = path.relative_to(HD / "x4").with_suffix(".json")
+        manifest = next((root / relative for root in (HD / "base", HD / "rom_sprites")
+                         if (root / relative).exists()), None)
+        if not manifest:
             print(f"{path}: no base sheet with this name, skipped")
             continue
         m = json.loads(manifest.read_text())
+        if m.get("rom", rs.SHA1) != rs.SHA1:
+            print(f"{path}: from The Lost Age, which does not load HD packs yet, skipped")
+            continue
         if "pixels" in m:  # from a snapshot
             width, height = m["width"], m["height"]
             frames = {m["id"]: bytes.fromhex(m["pixels"])}
@@ -284,26 +299,31 @@ def pack(find_rom, minimum):
             rom = find_rom()
             sprite = m["sprite"]
             asset = m.get("battle_asset")
-            party = m.get("party_base", False)
-            key = (sprite, asset, party)
+            codec = m.get("codec")        # set by extract_rom_sprites.py
+            variant = m.get("variant", 0)
+            party = m.get("party_base", False) or (codec == 0 and sprite in PARTY_BATTLE)
+            key = (sprite, asset, party, codec, variant)
             if key not in cache:
                 if party:
                     width, height, frames = bs.party_frames(rom, sprite)
+                elif codec is not None:
+                    width, height, _, frames, _ = bs.record_frames(rom, sprite)
                 elif asset is None:
                     width, height, frames = rs.sprite_frames(rom, sprite)
                 else:
                     width, height, frames = bs.frames(rom, sprite, asset)
+                frames = bs.recolour(rom, frames, variant)
                 palette = sorted({p for f in frames.values() for p in f if p})
                 cache[key] = width, height, frames, palette
             width, height, frames, palette = cache[key]
             colour = functools.partial(rs.colour, rom)
             if party:
-                base_id = 0x20000000 | sprite << 8  # layered party template
+                base_id = PARTY_BASE_ID | sprite << 8
             elif asset is not None:
-                base_id = 0x40000000 | sprite << 8
+                base_id = BATTLE_ASSET_ID | variant << 20 | sprite << 8
             else:
-                base_id = sprite * 1000
-            chosen = [(i, base_id + i) for i in m["frames"] if any(frames[i])]
+                base_id = sprite * FIELD_ID_STRIDE
+            chosen = [(i, base_id + i) for i in m["frames"] if any(frames.get(i, b""))]
         sheet = Image.open(path).convert("RGB")
         want = m["columns"] * width / (m["rows"] * height)
         if abs(sheet.width / sheet.height / want - 1) > 0.03:
@@ -352,7 +372,7 @@ def main():
         for slot, sprite, frame in matches:
             print(f"OAM {slot}: {PARTY_BATTLE[sprite].title()} (sprite {sprite}, frame {frame})")
         if not matches:
-            print("No Isaac or Garet battle objects found.")
+            print("No party battle objects found.")
     elif a.command == "snapshot":
         if not a.file:
             sys.exit("Name the snapshot file, for example local/hd/battle.bin")
