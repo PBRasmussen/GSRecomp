@@ -27,9 +27,11 @@
 // shows its last placement for one frame (TLA F12 tla_rewind_0009,
 // 2026-10-14: a town blipping in at the bottom).
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "gba_bus.h"
 
@@ -59,6 +61,7 @@ public:
         if (now < frame_ || a != key_[0] || b != key_[1] || c != key_[2]) {
             placed_ = {};
             pos_ = {};
+            std::fill(head_.begin(), head_.end(), kNone);
         }
         frame_ = now;
         key_ = {a, b, c};
@@ -78,12 +81,13 @@ public:
         const std::size_t index = static_cast<std::size_t>(slot - placed_.data());
         if (slot->record != record) {
             *slot = Placed{};
-            pos_[index] = {};
+            for (int h = 0; h < kHistory; ++h) unlink(index, h);
         }
         slot->record = record;
         slot->frame = now;
-        pos_[index][slot->next] = pos_key(static_cast<std::uint16_t>(y & 0xFF),
-                                          static_cast<std::uint16_t>(x & 0x1FF));
+        unlink(index, slot->next);
+        link(index, slot->next, pos_key(static_cast<std::uint16_t>(y & 0xFF),
+                                        static_cast<std::uint16_t>(x & 0x1FF)));
         Placement& p = slot->recent[slot->next];
         slot->next = (slot->next + 1) % kHistory;
         p.frame = now;
@@ -132,17 +136,22 @@ public:
         };
         const Placement* best = nullptr;
         bool best_live = false, best_tile = false;
-        const std::uint32_t key = pos_key(raw_y, raw_x);
-        for (std::size_t i = 0; i < placed_.size(); ++i) {
-            // Most records hold no placement at this raw position, and such a
-            // record can never answer: skip it before reading its sprite
-            // words (phone profile, 18 November 2026: this search was 3.8% of
-            // the game thread, mostly those reads).
-            const auto& keys = pos_[i];
-            bool any = false;
-            for (std::uint32_t k : keys) any |= (k == key);
-            if (!any) continue;
-            const Placed& r = placed_[i];
+        // Only records with a placement at this raw position can answer.
+        // They come from the position index, in record order as a full scan
+        // would visit them, so ties resolve the same way. The expanded view
+        // asks for every object on every row; scanning all 512 records each
+        // time was 80% of the software renderer's time with many objects on
+        // screen (16 ms a frame at the Camelot logo, 28 November 2026).
+        std::array<std::uint16_t, kSlots * kHistory> candidates;
+        std::size_t count = 0;
+        for (std::uint16_t e = head_[pos_key(raw_y, raw_x) & kPositionMask]; e != kNone;
+             e = link_[e])
+            candidates[count++] = static_cast<std::uint16_t>(e / kHistory);
+        std::sort(candidates.begin(), candidates.begin() + count);
+        count = static_cast<std::size_t>(
+            std::unique(candidates.begin(), candidates.begin() + count) - candidates.begin());
+        for (std::size_t n = 0; n < count; ++n) {
+            const Placed& r = placed_[candidates[n]];
             if (r.record == 0u || r.frame + kLifetime < now) continue;
             const bool record_kind = same_kind(bus.read16(r.record + 4u),
                                                bus.read16(r.record + 6u),
@@ -185,10 +194,36 @@ private:
     static constexpr std::uint32_t pos_key(std::uint16_t raw_y, std::uint16_t raw_x) {
         return 0x80000000u | (std::uint32_t(raw_y) << 9) | raw_x;
     }
-    std::array<Placed, 512> placed_{};
-    // Raw positions of placed_[i].recent, packed, so find() can rule a record
-    // out without walking its placements: kept in step with placed_.
-    std::array<std::array<std::uint32_t, kHistory>, 512> pos_{};
+    static constexpr std::size_t kSlots = 512;
+    std::array<Placed, kSlots> placed_{};
+    // Raw positions of placed_[i].recent, packed (0 = none): kept in step
+    // with placed_.
+    std::array<std::array<std::uint32_t, kHistory>, kSlots> pos_{};
+
+    // Every placement by raw position: head_[y << 9 | x] starts a list of
+    // entries (slot * kHistory + history index) linked through link_.
+    static constexpr std::uint32_t kPositionMask = 0x1FFFFu;
+    static constexpr std::uint16_t kNone = 0xFFFFu;
+    std::vector<std::uint16_t> head_ = std::vector<std::uint16_t>(kPositionMask + 1u, kNone);
+    std::array<std::uint16_t, kSlots * kHistory> link_{};
+
+    void link(std::size_t slot, int h, std::uint32_t key) {
+        const auto entry = static_cast<std::uint16_t>(slot * kHistory + std::size_t(h));
+        pos_[slot][h] = key;
+        link_[entry] = head_[key & kPositionMask];
+        head_[key & kPositionMask] = entry;
+    }
+    void unlink(std::size_t slot, int h) {
+        const std::uint32_t key = pos_[slot][h];
+        if (!key) return;
+        pos_[slot][h] = 0;
+        const auto entry = static_cast<std::uint16_t>(slot * kHistory + std::size_t(h));
+        for (std::uint16_t* at = &head_[key & kPositionMask]; *at != kNone; at = &link_[*at])
+            if (*at == entry) {
+                *at = link_[entry];
+                return;
+            }
+    }
     unsigned long long frame_ = 0;
     std::array<std::uint32_t, 3> key_{};
 };
