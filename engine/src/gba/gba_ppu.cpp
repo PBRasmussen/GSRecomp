@@ -100,7 +100,7 @@ void GbaPpu::serialize(gbarecomp::debug::SnapshotWriter& w) const {
     w.u32(cycle_in_dot_);
     w.u16(vcount_);
     w.u64(frame_count_);
-    w.boolean(has_latched_fb_);
+    w.boolean(has_latched_fb_ && !latched_raster_pending_);
     // Snapshot layout remains the fixed native 240x160 payload. At native width
     // retain the historical byte-for-byte path. A wide latch is row-major at
     // render_width(), so its first kFramebufferBytes are NOT the native image;
@@ -113,7 +113,7 @@ void GbaPpu::serialize(gbarecomp::debug::SnapshotWriter& w) const {
         constexpr std::size_t kNativeStride = kScreenWidth * 3u;
         const std::size_t wide_stride = render_width() * 3u;
         const std::size_t center_x = extra_left_ * 3u;
-        for (std::size_t y = 0; y < kScreenHeight; ++y) {
+        for (std::size_t y = 0; !latched_raster_pending_ && y < kScreenHeight; ++y) {
             std::memcpy(center.data() + y * kNativeStride,
                         latched_fb_.data() +
                             (y + extra_top_) * wide_stride + center_x,
@@ -143,6 +143,8 @@ void GbaPpu::deserialize(gbarecomp::debug::SnapshotReader& r) {
     // Native scene memory is a present-time cache, not part of the guest
     // snapshot payload. Never reuse it across a savestate restore.
     has_latched_native_state_ = false;
+    latched_raster_pending_ = false;
+    lazy_expanded_raster_ = false;
     const bool serialized_latch = r.boolean();
     if (!view_expanded()) {
         // Historical native-width restore path, deliberately unchanged.
@@ -175,6 +177,8 @@ void GbaPpu::reset() {
     vcount_ = 0;
     frame_count_ = 0;
     has_latched_fb_ = false;
+    latched_raster_pending_ = false;
+    lazy_expanded_raster_ = false;
     has_latched_native_state_ = false;
     affine_ref_valid_ = false;
     affine_line_ref_valid_.fill(false);
@@ -255,6 +259,7 @@ void GbaPpu::set_view_margins(uint32_t left, uint32_t right,
         // render after a live resize rather than interpreting it at the new
         // dimensions. Timing state and guest memory remain untouched.
         has_latched_fb_ = false;
+        latched_raster_pending_ = false;
         wide_margin_diagnostics_ = {};
         wide_margin_diagnostics_callback_ = nullptr;
         wide_margin_diagnostics_active_ = false;
@@ -2513,7 +2518,7 @@ void GbaPpu::render_scanline(uint32_t y,
     // skipped (MODIFICATIONS.md). The margin policy call in the expanded
     // branch is kept either way: it is how the game adapter learns what this
     // frame is, not part of putting pixels down.
-    if (!native_raster_enabled_ || !draw) {
+    if (!native_raster_enabled_ || !draw || (lazy_expanded_raster_ && view_expanded())) {
         if (view_expanded() && y < kScreenHeight && g_ws_margin_policy)
             (void)g_ws_margin_policy(dispcnt, io);
     } else if (!view_expanded()) {
@@ -2557,6 +2562,7 @@ void GbaPpu::latch_framebuffer(uint16_t dispcnt,
                                const uint8_t* vram,
                                const uint8_t* oam,
                                const uint8_t* pal) {
+    latched_raster_pending_ = false;
     render(latched_fb_.data(), dispcnt, io, vram, oam, pal);
     latch_native_scene_state(dispcnt, io, vram, oam, pal);
     has_latched_fb_ = true;
@@ -2566,7 +2572,9 @@ void GbaPpu::mark_framebuffer_latched() {
     // The run loop has already rendered the 160 authentic scanlines one at a
     // time. Synthesize only the host rows outside that raster from the VBlank
     // snapshot captured immediately before this call.
-    if (view_expanded() && has_latched_native_state_ &&
+    latched_raster_pending_ = lazy_expanded_raster_ && view_expanded() &&
+        has_latched_native_state_ && native_raster_enabled_;
+    if (!latched_raster_pending_ && view_expanded() && has_latched_native_state_ &&
         native_raster_enabled_) {
         if (g_ws_defer_native_rows) render_deferred_native_rows();
         render_vertical_margin_rows();
@@ -2582,6 +2590,15 @@ void GbaPpu::mark_framebuffer_latched() {
     wide_margin_diagnostics_ = {};
     wide_margin_diagnostics_callback_ = nullptr;
     wide_margin_diagnostics_active_ = false;
+}
+
+bool GbaPpu::materialize_latched_raster() {
+    if (!latched_raster_pending_ || !has_latched_fb_ ||
+        !view_expanded() || !has_latched_native_state_) return false;
+    render_deferred_native_rows();
+    render_vertical_margin_rows();
+    latched_raster_pending_ = false;
+    return true;
 }
 
 void GbaPpu::latch_native_scene_state(uint16_t dispcnt,

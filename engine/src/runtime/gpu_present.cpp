@@ -2,7 +2,7 @@
 
 #include <atomic>
 
-#if defined(__ANDROID__) && defined(GBARECOMP_HAVE_SDL2)
+#if defined(GBARECOMP_HAVE_SDL2) && (defined(__ANDROID__) || defined(_WIN32))
 
 #include <SDL.h>
 
@@ -12,8 +12,58 @@
 #include "gl_platform.h"
 #include "temporal_blend.h"
 
+#if !defined(GBARECOMP_GLES)
+#include <SDL_opengl_glext.h>
+#endif
+
 namespace gbarecomp {
 namespace {
+
+#if !defined(GBARECOMP_GLES)
+#define GSR_PRESENT_GL(X) \
+    X(PFNGLACTIVETEXTUREPROC, glActiveTexture) \
+    X(PFNGLATTACHSHADERPROC, glAttachShader) \
+    X(PFNGLBINDATTRIBLOCATIONPROC, glBindAttribLocation) \
+    X(PFNGLBINDBUFFERPROC, glBindBuffer) \
+    X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer) \
+    X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray) \
+    X(PFNGLBLITFRAMEBUFFERPROC, glBlitFramebuffer) \
+    X(PFNGLBUFFERDATAPROC, glBufferData) \
+    X(PFNGLCOMPILESHADERPROC, glCompileShader) \
+    X(PFNGLCREATEPROGRAMPROC, glCreateProgram) \
+    X(PFNGLCREATESHADERPROC, glCreateShader) \
+    X(PFNGLDELETESHADERPROC, glDeleteShader) \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D) \
+    X(PFNGLGENBUFFERSPROC, glGenBuffers) \
+    X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) \
+    X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays) \
+    X(PFNGLGETPROGRAMIVPROC, glGetProgramiv) \
+    X(PFNGLGETSHADERINFOLOGPROC, glGetShaderInfoLog) \
+    X(PFNGLGETSHADERIVPROC, glGetShaderiv) \
+    X(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation) \
+    X(PFNGLLINKPROGRAMPROC, glLinkProgram) \
+    X(PFNGLSHADERSOURCEPROC, glShaderSource) \
+    X(PFNGLUNIFORM1FPROC, glUniform1f) \
+    X(PFNGLUNIFORM1IPROC, glUniform1i) \
+    X(PFNGLUNIFORM2IPROC, glUniform2i) \
+    X(PFNGLUNIFORM4FPROC, glUniform4f) \
+    X(PFNGLUSEPROGRAMPROC, glUseProgram) \
+    X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)
+#define GSR_GL_DECLARE(type, name) type name = nullptr;
+GSR_PRESENT_GL(GSR_GL_DECLARE)
+#undef GSR_GL_DECLARE
+
+bool load_present_gl() {
+#define GSR_GL_LOAD(type, name) \
+    name = reinterpret_cast<type>(SDL_GL_GetProcAddress(#name)); \
+    if (!name) return false;
+    GSR_PRESENT_GL(GSR_GL_LOAD)
+#undef GSR_GL_LOAD
+    return true;
+}
+#undef GSR_PRESENT_GL
+#endif
 
 std::atomic<bool> g_accepting{false};
 bool g_offered = false;
@@ -33,7 +83,7 @@ struct State {
     bool ready = false;
     GLuint program = 0, vao = 0, vbo = 0, fbo_read = 0, fbo_draw = 0;
     GLint u_cur = -1, u_prev = -1, u_prev2 = -1, u_mode = -1, u_weight = -1;
-    GLint u_source = -1, u_size = -1, u_overlay = -1, u_overlay_on = -1;
+    GLint u_source = -1, u_size = -1, u_overlay = -1, u_overlay_on = -1, u_scale = -1;
     GLuint overlay = 0;
     int overlay_w = 0, overlay_h = 0;
     GLuint history[2] = {0, 0};  // [0] frame N-1, [1] frame N-2
@@ -42,8 +92,8 @@ struct State {
 } g;
 
 const char* kVertex =
-    "#version 300 es\n"
-    "layout(location = 0) in vec2 a_pos;\n"
+    "#version 130\n"
+    "in vec2 a_pos;\n"
     "out vec2 v_uv;\n"
     "void main() {\n"
     "  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n"  // top-down
@@ -54,9 +104,7 @@ const char* kVertex =
 // differs from N-1. Mode 2 blends every pixel with N-1. Use exact 8-bit
 // comparisons and nearest-neighbor sampling.
 const char* kFragment =
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "precision highp int;\n"
+    "#version 130\n"
     "uniform sampler2D u_cur;\n"
     "uniform sampler2D u_prev;\n"
     "uniform sampler2D u_prev2;\n"
@@ -66,6 +114,7 @@ const char* kFragment =
     "uniform ivec2 u_size;\n"
     "uniform sampler2D u_overlay;\n"  // rows top-down
     "uniform int u_overlay_on;\n"
+    "uniform int u_scale;\n"
     "in vec2 v_uv;\n"
     "out vec4 o_colour;\n"
     "void main() {\n"
@@ -83,13 +132,15 @@ const char* kFragment =
     "    c = c * (1.0 - u_weight) + texelFetch(u_prev, t, 0).rgb * u_weight;\n"
     "  }\n"
     "  if (u_overlay_on != 0) {\n"
-    "    vec4 o = texelFetch(u_overlay, top_down, 0);\n"
+    "    vec4 o = texelFetch(u_overlay, top_down / u_scale, 0);\n"
     "    c = mix(c, o.rgb, o.a);\n"
     "  }\n"
     "  o_colour = vec4(c, 1.0);\n"
     "}\n";
 
 GLuint compile(GLenum type, const char* source) {
+    const auto platform_source = gl_shader_source(source);
+    source = platform_source.c_str();
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, nullptr);
     glCompileShader(shader);
@@ -108,12 +159,16 @@ GLuint compile(GLenum type, const char* source) {
 bool init() {
     if (g.tried) return g.ready;
     g.tried = true;
+#if !defined(GBARECOMP_GLES)
+    if (!load_present_gl()) return false;
+#endif
     const GLuint vs = compile(GL_VERTEX_SHADER, kVertex);
     const GLuint fs = compile(GL_FRAGMENT_SHADER, kFragment);
     if (!vs || !fs) return false;
     g.program = glCreateProgram();
     glAttachShader(g.program, vs);
     glAttachShader(g.program, fs);
+    glBindAttribLocation(g.program, 0, "a_pos");
     glLinkProgram(g.program);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -132,6 +187,7 @@ bool init() {
     g.u_size = glGetUniformLocation(g.program, "u_size");
     g.u_overlay = glGetUniformLocation(g.program, "u_overlay");
     g.u_overlay_on = glGetUniformLocation(g.program, "u_overlay_on");
+    g.u_scale = glGetUniformLocation(g.program, "u_scale");
 
     GLint previous_vao = 0, previous_buffer = 0;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previous_vao);
@@ -165,7 +221,7 @@ bool ensure_history(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     }
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     g.history_w = w;
@@ -177,7 +233,14 @@ bool ensure_history(int w, int h) {
 }  // namespace
 
 void gpu_present_set_accepting(bool accepting) { g_accepting.store(accepting); }
-bool gpu_present_accepting() { return g_accepting.load(); }
+bool gpu_present_accepting(bool desktop_opt_in) {
+#if !defined(GBARECOMP_GLES)
+    if (!desktop_opt_in) return false;
+#else
+    (void)desktop_opt_in;
+#endif
+    return g_accepting.load() && SDL_GL_GetCurrentContext() && init();
+}
 
 void gpu_present_offer(const GpuPresentFrame& frame) {
     g_frame = frame;
@@ -225,7 +288,7 @@ bool upload_overlay(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         g.overlay_w = w;
         g.overlay_h = h;
         g_overlay.dirty_x = g_overlay.dirty_y = 0;
@@ -268,7 +331,11 @@ bool gpu_present_draw(SDL_Renderer* renderer, const GpuPresentFrame& frame,
     // Flush SDL's queued draws and make its GL context current.
     SDL_RenderFlush(renderer);
     if (!init()) return false;
-    if (!ensure_history(frame.width, frame.height)) return false;
+    // HD frames already use the field renderer's object flicker smoothing.
+    // In particular, do not copy the 4x picture into host blending history.
+    const int index = frame.scale > 1 ? 0 :
+        std::clamp(blend_index, 0, kTemporalBlendItemCount - 1);
+    if (index && !ensure_history(frame.width, frame.height)) return false;
 
     // Restore GL state on exit because SDL caches it.
     GLint program = 0, vao = 0, active = 0, viewport[4] = {};
@@ -287,7 +354,6 @@ bool gpu_present_draw(SDL_Renderer* renderer, const GpuPresentFrame& frame,
     const GLboolean blend = glIsEnabled(GL_BLEND);
     const GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
 
-    const int index = std::clamp(blend_index, 0, kTemporalBlendItemCount - 1);
     const bool selective = temporal_blend_index_is_selective(index);
     const int required = selective ? 2 : 1;
     int mode = 0;
@@ -308,7 +374,8 @@ bool gpu_present_draw(SDL_Renderer* renderer, const GpuPresentFrame& frame,
     glUniform1i(g.u_prev2, 2);
     glUniform1i(g.u_mode, mode);
     glUniform1f(g.u_weight, temporal_blend_weight_for_index(index));
-    glUniform2i(g.u_size, frame.width, frame.height);
+    glUniform2i(g.u_size, frame.width * frame.scale, frame.height * frame.scale);
+    glUniform1i(g.u_scale, frame.scale);
     glActiveTexture(GL_TEXTURE3);
     const bool overlay = g_overlay.visible && upload_overlay(frame.width, frame.height);
     glUniform1i(g.u_overlay, 3);
@@ -317,9 +384,10 @@ bool gpu_present_draw(SDL_Renderer* renderer, const GpuPresentFrame& frame,
     // Draw to the window framebuffer.
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fbo));
     glViewport(dest.x, out_h - (dest.y + dest.h), dest.w, dest.h);
-    glUniform4f(g.u_source, static_cast<float>(source.x), static_cast<float>(source.y),
-                static_cast<float>(source.x + source.w),
-                static_cast<float>(source.y + source.h));
+    glUniform4f(g.u_source, static_cast<float>(source.x * frame.scale),
+                static_cast<float>(source.y * frame.scale),
+                static_cast<float>((source.x + source.w) * frame.scale),
+                static_cast<float>((source.y + source.h) * frame.scale));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     // History for the blend: N-1 becomes N-2, this frame becomes N-1, kept
@@ -357,11 +425,11 @@ bool gpu_present_draw(SDL_Renderer* renderer, const GpuPresentFrame& frame,
 
 }  // namespace gbarecomp
 
-#else  // desktop: the copied path only
+#else  // no SDL: the copied path only
 
 namespace gbarecomp {
 void gpu_present_set_accepting(bool) {}
-bool gpu_present_accepting() { return false; }
+bool gpu_present_accepting(bool) { return false; }
 void gpu_present_offer(const GpuPresentFrame&) {}
 void gpu_present_withdraw() {}
 const GpuPresentFrame* gpu_present_current() { return nullptr; }

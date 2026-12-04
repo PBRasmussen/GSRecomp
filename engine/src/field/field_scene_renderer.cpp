@@ -1417,6 +1417,8 @@ const char* kObjectSampling =
 
 const char* kObjectFragment =
     "uniform usampler2D u_palette;\n"
+    "uniform usampler2D u_hd_objects;\n"
+    "uniform int u_hd_row;\n"
     "uniform sampler2D u_window;\n"     // this pixel's 6-bit window control
     "uniform sampler2D u_top_record;\n" // pass 1's result; read only in pass 2
     "uniform int u_bank;\n"             // 4-bit palette bank
@@ -1439,8 +1441,26 @@ const char* kObjectFragment =
     "        float(console_px.x) >= u_lift_box.z ||\n"
     "        float(console_px.y) >= u_lift_box.w) discard;\n"
     "  }\n"
-    "  int index = sample_object(console_px, dispcnt);\n"
-    "  if (u_eight_bit == 0) index += u_bank * 16;\n"
+    "  int index;\n"
+    "  if (u_hd_row > 0) {\n"
+    "    if (u_clip_native != 0 && !inside_native(console_px)) discard;\n"
+    "    vec2 p = v_local;\n"
+    "    if (u_affine != 0) {\n"
+    "      vec2 d = p - u_box * 0.5;\n"
+    "      p = vec2(dot(u_transform_pd.xy, d), dot(u_transform_pd.zw, d)) + u_size * 0.5;\n"
+    "    }\n"
+    // The HD texture holds the object at 4x, unflipped (upload_hd_object).
+    "    ivec2 hd_size = ivec2(u_size) * 4;\n"
+    "    ivec2 texel = ivec2(floor(p * 4.0));\n"
+    "    if (any(lessThan(texel, ivec2(0))) || any(greaterThanEqual(texel, hd_size))) discard;\n"
+    "    if (u_hflip != 0) texel.x = hd_size.x - 1 - texel.x;\n"
+    "    if (u_vflip != 0) texel.y = hd_size.y - 1 - texel.y;\n"
+    "    index = int(texelFetch(u_hd_objects, texel + ivec2(0, u_hd_row - 1), 0).r);\n"
+    "    if (index == 0) discard;\n"
+    "  } else {\n"
+    "    index = sample_object(console_px, dispcnt);\n"
+    "    if (u_eight_bit == 0) index += u_bank * 16;\n"
+    "  }\n"
     "\n"
     // Bit 4 of the window control is the OBJ layer's own enable.
     "  int wc = int(round(texelFetch(u_window, ivec2(gl_FragCoord.xy), 0).r"
@@ -1789,6 +1809,7 @@ FieldSceneRenderer::~FieldSceneRenderer() {
     if (window_) surface_->destroy_program(window_);
     if (vram_) surface_->destroy_texture(vram_);
     if (palette_) surface_->destroy_texture(palette_);
+    if (hd_objects_) surface_->destroy_texture(hd_objects_);
     if (id_grid_) surface_->destroy_texture(id_grid_);
     if (atlas_) surface_->destroy_texture(atlas_);
     if (row_io_) surface_->destroy_texture(row_io_);
@@ -1918,9 +1939,33 @@ bool FieldSceneRenderer::init(gbarecomp::GpuSurface* surface) {
     return true;
 }
 
-bool FieldSceneRenderer::set_output_size(int width, int height) {
-    if (!ready_ || !surface_) return false;
-    if (!surface_->set_target_size(width, height)) return false;
+bool FieldSceneRenderer::upload_hd_object(int slot, unsigned tile, int width, int height,
+                                          const std::uint8_t* pixels) {
+    constexpr int kCell = kHdObjectMaxSize * kHdObjectScale;
+    if (!ready_ || slot < 0 || slot >= FieldScene::kObjects ||
+        hd_object_count_ >= kHdObjectMax || width <= 0 || height <= 0 ||
+        width > kHdObjectMaxSize || height > kHdObjectMaxSize)
+        return false;
+    if (!hd_objects_)
+        hd_objects_ = surface_->create_texture(kCell, kCell * kHdObjectMax,
+                                               gbarecomp::GpuTextureFormat::R8UI, false);
+    if (!hd_objects_) return false;
+    // One cell per object, stacked vertically; the shader reads the top-left
+    // width*4 x height*4 of its cell.
+    const int row = kCell * hd_object_count_++;
+    surface_->update_texture(hd_objects_, 0, row, width * kHdObjectScale,
+                             height * kHdObjectScale, pixels);
+    hd_object_rows_[slot] = row;
+    hd_object_tiles_[slot] = tile;
+    return true;
+}
+
+bool FieldSceneRenderer::set_output_size(int width, int height, int scale) {
+    // Reported by declined_reason() if any step below fails.
+    declined_ = "the output size was refused";
+    if (!ready_ || !surface_ || scale < 1) return false;
+    const int raster_w = width * scale, raster_h = height * scale;
+    if (!surface_->set_target_size(raster_w, raster_h)) return false;
     if (prof().margin_scroll_rows && row_io_rows_ != FieldScene::kRows + height) {
         const auto texture = surface_->create_texture(
             static_cast<int>(FieldScene::kLineIoBytes), FieldScene::kRows + height,
@@ -1930,7 +1975,7 @@ bool FieldSceneRenderer::set_output_size(int width, int height) {
         row_io_ = texture;
         row_io_rows_ = FieldScene::kRows + height;
     }
-    if (width != output_w_ || height != output_h_ || !top_ || !second_ ||
+    if (width != output_w_ || height != output_h_ || scale != output_scale_ || !top_ || !second_ ||
         !obj_window_mask_ || !window_control_) {
         if (top_) { surface_->destroy_texture(top_); top_ = 0; }
         if (second_) { surface_->destroy_texture(second_); second_ = 0; }
@@ -1942,21 +1987,23 @@ bool FieldSceneRenderer::set_output_size(int width, int height) {
             surface_->destroy_texture(window_control_);
             window_control_ = 0;
         }
-        top_ = surface_->create_texture(width, height,
+        top_ = surface_->create_texture(raster_w, raster_h,
                                         gbarecomp::GpuTextureFormat::RGBA8,
                                         false);
-        second_ = surface_->create_texture(width, height,
+        second_ = surface_->create_texture(raster_w, raster_h,
                                            gbarecomp::GpuTextureFormat::RGBA8,
                                            false);
         obj_window_mask_ = surface_->create_texture(
-            width, height, gbarecomp::GpuTextureFormat::RGBA8, false);
+            raster_w, raster_h, gbarecomp::GpuTextureFormat::RGBA8, false);
         window_control_ = surface_->create_texture(
-            width, height, gbarecomp::GpuTextureFormat::RGBA8, false);
+            raster_w, raster_h, gbarecomp::GpuTextureFormat::RGBA8, false);
         if (!top_ || !second_ || !obj_window_mask_ || !window_control_)
             return false;
     }
     output_w_ = width;
     output_h_ = height;
+    output_scale_ = scale;
+    declined_ = nullptr;
     return true;
 }
 
@@ -2940,13 +2987,14 @@ bool FieldSceneRenderer::ensure_shake_target() {
             return false;
         }
     }
-    if (!shake_target_ || shake_target_w_ != output_w_ ||
-        shake_target_h_ != output_h_) {
+    const int raster_w = output_w_ * output_scale_, raster_h = output_h_ * output_scale_;
+    if (!shake_target_ || shake_target_w_ != raster_w ||
+        shake_target_h_ != raster_h) {
         if (shake_target_) surface_->destroy_texture(shake_target_);
         shake_target_ = surface_->create_texture(
-            output_w_, output_h_, gbarecomp::GpuTextureFormat::RGBA8, false);
-        shake_target_w_ = output_w_;
-        shake_target_h_ = output_h_;
+            raster_w, raster_h, gbarecomp::GpuTextureFormat::RGBA8, false);
+        shake_target_w_ = raster_w;
+        shake_target_h_ = raster_h;
         if (!shake_target_) {
             shake_failed_ = true;
             return false;
@@ -2989,16 +3037,17 @@ bool FieldSceneRenderer::ensure_flicker_targets() {
             return false;
         }
     }
-    if (!flicker_this_ || !flicker_other_ || flicker_target_w_ != output_w_ ||
-        flicker_target_h_ != output_h_) {
+    const int raster_w = output_w_ * output_scale_, raster_h = output_h_ * output_scale_;
+    if (!flicker_this_ || !flicker_other_ || flicker_target_w_ != raster_w ||
+        flicker_target_h_ != raster_h) {
         if (flicker_this_) surface_->destroy_texture(flicker_this_);
         if (flicker_other_) surface_->destroy_texture(flicker_other_);
         flicker_this_ = surface_->create_texture(
-            output_w_, output_h_, gbarecomp::GpuTextureFormat::RGBA8, false);
+            raster_w, raster_h, gbarecomp::GpuTextureFormat::RGBA8, false);
         flicker_other_ = surface_->create_texture(
-            output_w_, output_h_, gbarecomp::GpuTextureFormat::RGBA8, false);
-        flicker_target_w_ = output_w_;
-        flicker_target_h_ = output_h_;
+            raster_w, raster_h, gbarecomp::GpuTextureFormat::RGBA8, false);
+        flicker_target_w_ = raster_w;
+        flicker_target_h_ = raster_h;
         if (!flicker_this_ || !flicker_other_) {
             flicker_failed_ = true;
             return false;
@@ -3257,11 +3306,11 @@ bool FieldSceneRenderer::draw(const FieldScene& scene, bool side_picture) {
     // this frame mixed with it (sprite_flicker.h). Off, or nothing
     // alternating, is the plain single draw.
     bool other_drawn = false;
-    if (flicker_weight_ > 0.0f && ready_ && output_w_ > 0 && output_h_ > 0 &&
-        ensure_flicker_targets()) {
+    if (flicker_weight_ > 0.0f && ready_ && output_w_ > 0 && output_h_ > 0) {
         SceneObjectTable other;
         if (scene.valid &&
-            sprite_flicker_other_phase(scene.objects, flicker_history_, &other)) {
+            sprite_flicker_other_phase(scene.objects, flicker_history_, &other) &&
+            ensure_flicker_targets()) {
             if (!flicker_scene_) flicker_scene_ = std::make_unique<FieldScene>();
             *flicker_scene_ = scene;
             flicker_scene_->objects = other;
@@ -3570,6 +3619,7 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
     surface_->set_uniform_int(object_, "u_window", 2);
     surface_->set_uniform_int(object_, "u_row_io", 3);
     surface_->set_uniform_int(object_, "u_top_record", 4);
+    surface_->set_uniform_int(object_, "u_hd_objects", 5);
     // Same camera the background quad's v_screen uses, so an object
     // fragment's gl_FragCoord recovers the console pixel the same way.
     surface_->set_uniform_vec2(object_, "u_camera", camera_x, camera_y);
@@ -3597,10 +3647,8 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
         surface_->set_uniform_vec2(window_, "u_iris_axes", iris.a2, iris.b2);
     }
 
-    const gbarecomp::GpuTexture textures2[4] = {
-        vram_, palette_, window_control_, row_io_};
-    const gbarecomp::GpuTexture textures3[5] = {
-        vram_, palette_, window_control_, row_io_, top_};
+    const gbarecomp::GpuTexture object_textures[6] = {
+        vram_, palette_, window_control_, row_io_, top_, hd_objects_ ? hd_objects_ : vram_};
     const gbarecomp::GpuTexture window_textures[2] = {obj_window_mask_, row_io_};
     // Backgrounds additionally carry the room buffer's id grid and atlas and
     // this frame's per-row registers and affine references, at the fixed
@@ -4203,6 +4251,10 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
         surface_->set_uniform_int(object_, "u_eight_bit", O.palette < 0 ? 1 : 0);
         surface_->set_uniform_int(object_, "u_hflip", O.hflip ? 1 : 0);
         surface_->set_uniform_int(object_, "u_vflip", O.vflip ? 1 : 0);
+        const int hd_row = output_scale_ == kHdObjectScale && !extra && hd_objects_ &&
+            hd_object_tiles_[slot] == O.tile
+            ? hd_object_rows_[slot] : -1;
+        surface_->set_uniform_int(object_, "u_hd_row", hd_row + 1);
 
         // A rotated object is drawn over a box, not over the sprite: the same
         // size normally, twice it when the object asks for the room to rotate
@@ -4234,9 +4286,14 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
         quad.u1 = box_w;
         quad.v1 = box_h;
         quad.depth = static_cast<float>(key) / 1024.0f;
-        surface_->draw_quads(object_, &quad, 1,
-                             second_pass ? textures3 : textures2,
-                             second_pass ? 5 : 4);
+        auto draw_quad = [&] {
+            // Never bind the current color attachment as a sampled texture.
+            const gbarecomp::GpuTexture first_pass[6] = {
+                vram_, palette_, window_control_, row_io_, window_control_, object_textures[5]};
+            surface_->draw_quads(object_, &quad, 1,
+                                 second_pass ? object_textures : first_pass, 6);
+        };
+        draw_quad();
         // The game supplies the canvas continuation period, never an inferred
         // sprite kind. Copies keep the same artwork, phase, blend and order;
         // the fragment guard leaves every native pixel to the original draw.
@@ -4262,8 +4319,7 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
                             quad.x < win_x + 240.0f && quad.x + box_w > win_x &&
                             quad.y < win_y + 160.0f && quad.y + box_h > win_y)
                             continue;
-                        surface_->draw_quads(object_, &quad, 1,
-                            second_pass ? textures3 : textures2, second_pass ? 5 : 4);
+                        draw_quad();
                     }
                 quad.x = x0;
                 quad.y = y0;
@@ -4291,9 +4347,7 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
                 if (x == x0 && y == y0) continue;
                 quad.x = x;
                 quad.y = y;
-                surface_->draw_quads(object_, &quad, 1,
-                                     second_pass ? textures3 : textures2,
-                                     second_pass ? 5 : 4);
+                draw_quad();
             }
     };
 
@@ -4424,8 +4478,8 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
     // (its shader reads pass textures at gl_FragCoord, so moving its quad
     // would not move the picture) and is drawn back offset and scaled.
     const bool shaking = shake_.active() && shake_blit_ && shake_target_ &&
-                         shake_target_w_ == output_w_ &&
-                         shake_target_h_ == output_h_;
+                         shake_target_w_ == output_w_ * output_scale_ &&
+                         shake_target_h_ == output_h_ * output_scale_;
     const gbarecomp::GpuTexture destination = shaking ? shake_target_ : 0;
     surface_->bind_color_target(phase == FlickerPhase::Other ? flicker_other_
                                 : phase == FlickerPhase::Mix ? flicker_this_
@@ -4469,9 +4523,10 @@ bool FieldSceneRenderer::draw_frame(const FieldScene& scene,
         surface_->set_uniform_mat4(shake_blit_, "u_transform", transform);
         surface_->set_uniform_int(shake_blit_, "u_tex", 0);
         surface_->set_uniform_vec2(shake_blit_, "u_size",
-                                   static_cast<float>(output_w_),
-                                   static_cast<float>(output_h_));
-        surface_->set_uniform_vec2(shake_blit_, "u_offset", shake_dx, -shake_dy);
+                                   static_cast<float>(output_w_ * output_scale_),
+                                   static_cast<float>(output_h_ * output_scale_));
+        surface_->set_uniform_vec2(shake_blit_, "u_offset",
+                                   shake_dx * output_scale_, -shake_dy * output_scale_);
         surface_->set_uniform_float(shake_blit_, "u_scale", shake_scale);
         surface_->draw_quads(shake_blit_, &full, 1, &shake_target_, 1);
     }

@@ -875,6 +875,7 @@ void dispatch(const TcpDebugServer::Context& ctx, std::string_view req,
     }
     if (contains("\"screenshot\"")) {
         if (!ctx.bus || !ctx.ppu) { emit_error(out, "ppu unavailable"); return; }
+        ctx.ppu->materialize_latched_raster();
         const uint8_t* rgb = nullptr;
         std::vector<uint8_t> live;
         if (ctx.ppu->has_latched_framebuffer()) {
